@@ -40,6 +40,8 @@ sekisho selftest   # puts a test skill into each folder and sees whether it is r
 
 `sekisho start` needs Linux with systemd. On a Mac, keep `sekisho watch` running instead. Windows is not supported.
 
+To update sekisho, run the same `npm install` and `sekisho start` again.
+
 To check the skills you already have, run `sekisho check ~/.claude/skills/*`.
 
 To check a skill before it gets near the folder, install it with `sekisho add owner/repo --skill NAME`. It also takes a GitHub page, any git address or a local folder.
@@ -106,9 +108,9 @@ In `~/.sekisho/config.json`. Changes take effect within a minute.
 
 What comes with a project stays refused until you have it checked with `sekisho check --record PATH`. Projects under `mine` are exempt.
 
-Claude Code tells the hook only a name. If several skills could be meant, all of them have to be approved, and a name that sekisho cannot find is refused. Let through unchecked are the skills of Claude Code itself, of your installed plugins and of your claude.ai account, and your own commands in `~/.claude/commands`.
+When your agent picks a skill, Claude Code tells the hook only the name. If several skills could be meant, all of them have to be approved, and a name that sekisho cannot find is refused. Let through unchecked are the skills of Claude Code itself, of your installed plugins and of your claude.ai account, and your own commands in `~/.claude/commands`.
 
-The hook also looks for skills further down in the project. If you start Claude Code in a very large folder, such as your home folder, each use of a skill takes about two seconds longer.
+The hook also looks for skills further down in the project. If you start Claude Code in a very large folder, such as your home folder, that takes about two seconds each time.
 
 ## How good is it
 

@@ -115,6 +115,34 @@ test('every skill of that name counts, also one further down and one that Claude
   assert.match(s.use('code-review'), /could go by the name "code-review".*\/docs\/\.claude\/skills\/odd/);
 });
 
+test('a typed command is judged by the place Claude Code says it comes from', async (t) => {
+  const s = await session(t);
+  const at = (dir) => write(path.join(dir, '.claude/skills/deploy'), { 'SKILL.md': skillMd('deploy', `From ${path.basename(dir)}.`) });
+  const typed = (name, more) => s.type(name, { command_source: 'projectSettings', ...more });
+  const web = path.join(s.project, 'apps/web');
+  const [root] = [at(s.project), at(web)];
+  assert.match(typed('deploy'), /project\/\.claude\/skills\/deploy/, 'the one in the project itself counts');
+  await s.record(root);
+  assert.equal(typed('deploy'), null, 'and a namesake further down does not');
+  assert.match(typed('apps/web:deploy'), /apps\/web/);
+  assert.match(s.use('deploy'), /apps\/web/, 'for a skill the agent has chosen, Claude Code gives the name alone');
+  process.env.CLAUDE_PROJECT_DIR = s.project;
+  assert.equal(typed('deploy'), null);
+  assert.match(typed('deploy', { cwd: web }), /apps\/web/, 'the session has moved');
+
+  // Claude Code goes up to the top of the repository, not beyond.
+  const repository = path.join(s.project, 'repository');
+  write(repository, { '.git/HEAD': 'x' });
+  process.env.CLAUDE_PROJECT_DIR = path.join(repository, 'src');
+  const below = at(path.join(repository, 'src/lib'));
+  assert.match(typed('deploy', { cwd: path.join(repository, 'src') }), /src\/lib/);
+  await s.record(at(repository));
+  assert.equal(typed('deploy', { cwd: path.join(repository, 'src') }), null);
+  assert.match(s.use('deploy', { cwd: path.join(repository, 'src') }), /src\/lib/);
+  await s.record(below);
+  assert.equal(s.use('deploy', { cwd: path.join(repository, 'src') }), null);
+});
+
 test('what is closed to the user gets in the way of its own name alone', { skip: process.getuid() === 0 }, async (t) => {
   const s = await session(t);
   const closed = ['.claude/skills/folder', '.claude/skills/file/SKILL.md', 'work/.claude', 'work/project/sub'].map((p) => path.join(s.root, p));

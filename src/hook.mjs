@@ -2,9 +2,10 @@
 // It covers what the watcher cannot: the seconds before a new skill is moved out, a watcher
 // that is not running, and skills that come with a project.
 //
-// Claude Code tells a hook only the name. So the hook looks in every place Claude Code loads from, and each skill
-// that could be meant has to be approved, not only the one that Claude Code would prefer. A name that turns up nowhere
-// is refused, unless it belongs to Claude Code itself, to a plugin or to the user's claude.ai account.
+// When the agent picks a skill, Claude Code tells a hook only the name. So the hook looks in every place Claude Code
+// loads from, and each skill that could be meant has to be approved, not only the one that Claude Code would prefer.
+// A name that turns up nowhere is refused, unless it belongs to Claude Code itself, to a plugin or to the user's
+// claude.ai account.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -132,6 +133,19 @@ function candidates(name, cwd, config) {
   return [...found, ...commands.map((at) => ({ at, how: YES }))];
 }
 
+/**
+ * For a typed command Claude Code says where it comes from. These are the skill folders it has read at the start from
+ * there. A skill in one of them keeps its plain name, and a namesake further down goes by its folder and name.
+ */
+function readAtStart(source, name, cwd) {
+  if (source === 'userSettings') return [personal('skills')];
+  const start = realPlace(path.resolve(process.env.CLAUDE_PROJECT_DIR || cwd));
+  if (source !== 'projectSettings' || name.includes(':') || realPlace(cwd) !== start) return []; // Moving the session brings other skills in.
+  const up = withParents(start);
+  const top = up.findIndex((d) => isThere(path.join(d, '.git'))); // It goes up to the top of the repository.
+  return up.slice(0, Math.max(top, 0) + 1).map((d) => path.join(d, '.claude/skills'));
+}
+
 /** Skills further down in the project, which Claude Code loads once it works on files there. A very large folder is not searched to the end. */
 function furtherDown(name, cwd, timeout) {
   const roots = [...new Set([cwd, process.env.CLAUDE_PROJECT_DIR].filter(Boolean).map((d) => realPlace(path.resolve(d))))];
@@ -228,15 +242,18 @@ export function refuse(home, input) {
   if (!name) return 'sekisho was not told which skill is meant, so it may not be used.';
   const state = stateOf(home);
   const cwd = path.resolve(input.cwd || '.');
-  const isOwn = input.command_source === 'userSettings'; // For a typed command Claude Code says where it comes from.
-  const near = isOwn ? meant(inside(personal('skills')), name) : candidates(name, cwd, state.config);
-  const isTaken = near.some((f) => f.how === YES) || input.command_source === 'plugin' || isFromPlugin(name) || isKnown(name, home);
-  // By the rules of Claude Code, a skill further down does not get a name that is taken. So that search may be short.
-  const far = isOwn ? [] : furtherDown(name, cwd, isTaken ? 2000 : 10_000);
+  const source = input.command_source;
+  const isSure = ({ how }) => how === YES;
+  const typed = meant(readAtStart(source, name, cwd).flatMap(inside), name);
+  const isSettled = source === 'userSettings' || typed.some(isSure);
+  const near = isSettled ? typed : candidates(name, cwd, state.config);
+  const isTaken = near.some(isSure) || source === 'plugin' || isFromPlugin(name) || isKnown(name, home);
+  // A skill further down does not get a name that is taken. So that search may be short.
+  const far = isSettled ? [] : furtherDown(name, cwd, isTaken ? 2000 : 10_000);
   for (const found of [...near, ...far]) {
     const against = objection(name, found, state);
     if (against) return against;
   }
-  if (isTaken || far.some((f) => f.how === YES)) return null;
+  if (isTaken || far.some(isSure)) return null;
   return `sekisho cannot tell where the skill "${name}" comes from, so it may not be used. If it is in a folder that was added to this session, tell the user to add the .claude/skills in there to "folders" in ${short(home.at('config.json'))}.`;
 }

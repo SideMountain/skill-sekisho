@@ -41,6 +41,7 @@ test('a personal skill may be used once it is approved, and goes by both of its 
   assert.equal(s.use('/ready'), null);
   write(path.join(s.skills, 'folder-name'), { 'SKILL.md': skillMd('written-name') });
   for (const name of ['folder-name', 'written-name', 'Written-Name']) assert.match(s.use(name), /has not finished checking/, name);
+  assert.match(s.type('written-name', { command_source: 'userSettings' }), /has not finished checking/);
   assert.equal(s.use('ready'), null, 'a new skill does not get in the way of the others');
   write(path.join(s.skills, 'ready'), { 'SKILL.md': skillMd('ready', 'Changed.') });
   assert.match(s.use('ready'), /has not finished checking/);
@@ -53,17 +54,24 @@ test('a skill whose name cannot be read for certain could be any skill', async (
   assert.match(s.use('ready'), /\/odd/);
   await s.record(odd);
   assert.equal(s.use('ready'), null);
-  write(path.join(s.skills, 'pack'), { '.claude-plugin/plugin.json': '{}', 'skills/x/SKILL.md': skillMd('x') });
-  assert.match(s.use('x'), /\/pack/, 'a folder with a plugin in it brings skills under other names');
+  assert.equal(s.use('odd'), null);
+  assert.match(s.use('unknown'), /cannot tell/, 'it does not speak for a name that turns up nowhere');
+
+  const pack = write(path.join(s.skills, 'pack'), { '.claude-plugin/plugin.json': '{"name":"tools"}', 'skills/x/SKILL.md': skillMd('x') });
+  for (const name of ['x', 'tools:x', 'ready']) assert.match(s.use(name), /\/pack/, 'a folder with a plugin in it brings skills under other names');
+  await s.record(pack);
+  for (const name of ['x', 'tools:x', 'ready', 'pack']) assert.equal(s.use(name), null, name);
+  assert.match(s.use('unknown'), /cannot tell/);
 });
 
 test('names in a SKILL.md', () => {
   const named = (front) => writtenName(`---\n${front}\n---\nText`);
-  for (const front of ['name: a-b', 'name: "a-b"', "name: 'a-b'", 'name: a-b # note', 'description: >\n  x: y\n  z\nname: a-b', 'name: a-b\nmetadata:\n  name: c', 'allowed-tools:\n- Read\nname: a-b']) assert.equal(named(front), 'a-b', front);
-  for (const none of ['description: x', 'metadata:\n  name: x']) assert.equal(named(none), undefined, none);
-  assert.equal(writtenName('# No front matter'), undefined);
-  for (const unsure of ['name: |\n  a', 'name: a\n  b', 'name:\n  a', 'name: &x a', '"name": a', '{name: a}', 'name: a\nname: b', 'name: "a\\x62"', '? name\n: a']) assert.equal(named(unsure), null, unsure);
-  assert.equal(writtenName('---\nname: a'), null, 'never closed');
+  for (const front of ['name: a-b', 'name: "a-b"', "name: 'a-b'", 'name: a-b # note', 'description: >\n  x: y\n  z\nname: a-b', 'name: a-b\nmetadata:\n  name: c', 'allowed-tools:\n- Read\nname: a-b']) assert.deepEqual(named(front), { name: 'a-b', sure: true }, front);
+  for (const none of ['description: x', 'metadata:\n  name: x']) assert.deepEqual(named(none), { sure: true }, none);
+  assert.deepEqual(writtenName('# No front matter'), { sure: true });
+  for (const unsure of ['name: |\n  a', 'name: a\n  b', 'name:\n  a', 'name: &x a', '"name": a', '{name: a}', 'name: a\nname: b', 'name: "a\\x62"', '? name\n: a']) assert.deepEqual(named(unsure), { sure: false }, unsure);
+  assert.deepEqual(named('name: a-b\nmetadata.x: {\n}'), { name: 'a-b', sure: false }, 'the rest is too much for this reader');
+  assert.deepEqual(writtenName('---\nname: a'), { sure: false }, 'never closed');
 });
 
 test('what comes with a project has to be approved, wherever it is', async (t) => {
@@ -83,6 +91,46 @@ test('what comes with a project has to be approved, wherever it is', async (t) =
   write(path.join(s.project, 'apps/web/.claude/skills/deploy'), { 'extra.md': 'x' });
   for (const name of ['deploy', 'apps/web:deploy']) assert.match(s.use(name), /nobody has checked/, name);
   assert.match(s.use('deploy', { cwd: path.join(s.project, 'apps/web/src') }), /nobody has checked/);
+});
+
+test('every skill of that name counts, also one further down and one that Claude Code would not prefer', async (t) => {
+  const s = await session(t);
+  write(path.join(s.root, '.claude/plugins'), { 'installed_plugins.json': JSON.stringify({ plugins: { 'tools@shop': [{ installPath: path.join(s.root, 'tools') }] } }) });
+  const places = {
+    ready: 'apps/web/.claude/skills/ready', 'tools:run': 'apps/.claude/skills/run', 'code-review': 'node_modules/x/.claude/skills/other', '/ready': 'two\nlines/.claude/skills/ready',
+  };
+  for (const [name, place] of Object.entries(places)) {
+    assert.equal(s.use(name), null, name);
+    const at = write(path.join(s.project, place), { 'SKILL.md': skillMd(name.replace('/', ''), `Another one, ${place}.`) });
+    assert.match(s.use(name), /nobody has checked/, place);
+    await s.record(at);
+    assert.equal(s.use(name), null, place);
+  }
+  write(s.project, { 'elsewhere/skills/ready/SKILL.md': skillMd('ready', 'Another one.') });
+  fs.mkdirSync(path.join(s.project, 'lib'));
+  fs.symlinkSync('../elsewhere', path.join(s.project, 'lib/.claude'));
+  assert.match(s.use('ready'), /nobody has checked/, 'below a link');
+  assert.equal(s.type('ready', { command_source: 'userSettings' }), null, 'typed, and Claude Code says that it is the personal one');
+  write(s.project, { 'docs/.claude/skills/odd/SKILL.md': '---\n"name": x\n---\n' });
+  assert.match(s.use('code-review'), /could go by the name "code-review".*\/docs\/\.claude\/skills\/odd/);
+});
+
+test('what is closed to the user gets in the way of its own name alone', { skip: process.getuid() === 0 }, async (t) => {
+  const s = await session(t);
+  const closed = ['.claude/skills/folder', '.claude/skills/file/SKILL.md', 'work/.claude', 'work/project/sub'].map((p) => path.join(s.root, p));
+  const blind = path.join(s.skills, 'blind');
+  write(s.root, { '.claude/skills/folder/SKILL.md': skillMd('folder'), '.claude/skills/file/SKILL.md': skillMd('file'), 'work/.claude/skills/x/SKILL.md': skillMd('x'), 'work/project/sub/.claude/skills/x/SKILL.md': skillMd('x') });
+  try {
+    for (const at of closed) fs.chmodSync(at, 0);
+    for (const name of ['ready', 'code-review']) assert.equal(s.use(name), null, name);
+    for (const name of ['folder', 'file']) assert.match(s.use(name), /has not finished checking/, name);
+
+    write(blind, { 'SKILL.md': skillMd('ready', 'Another one.') });
+    fs.chmodSync(blind, 0o311);
+    assert.match(s.use('ready'), /\/blind/, 'a file can be opened by its name in a folder that cannot be listed');
+  } finally {
+    for (const at of [...closed, blind].filter((p) => fs.existsSync(p))) fs.chmodSync(at, 0o755);
+  }
 });
 
 test('a project cannot hide a skill behind a name that is allowed', async (t) => {

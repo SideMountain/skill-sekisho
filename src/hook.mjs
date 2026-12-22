@@ -3,13 +3,13 @@
 // that is not running, and skills that come with a project.
 //
 // Claude Code tells a hook only the name. So the hook looks in every place Claude Code loads from, and each skill
-// that could be meant has to be approved. A name that turns up nowhere is refused, unless it belongs to Claude Code
-// itself, to a plugin or to the user's claude.ai account.
+// that could be meant has to be approved, not only the one that Claude Code would prefer. A name that turns up nowhere
+// is refused, unless it belongs to Claude Code itself, to a plugin or to the user's claude.ai account.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isIgnored, look, stateOf } from './gate.mjs';
-import { exists, expand, readText, realPlace, short, under } from './home.mjs';
+import { expand, readText, realPlace, short, under } from './home.mjs';
 import { cleanEnv } from './review.mjs';
 import { linesOf } from './rules.mjs';
 import { holdsSkill, isSkillFile } from './tree.mjs';
@@ -22,44 +22,64 @@ const SOMETIMES = ['artifact-capabilities', 'artifact-diagramming', 'claude-in-c
 const isSame = (a, b) => a.normalize('NFC').toLowerCase() === b.normalize('NFC').toLowerCase();
 const isPlain = (name) => !path.isAbsolute(name) && !name.split(/[\\/:]/).some((part) => ['', '.', '..'].includes(part));
 
-function inside(folder) {
+/**
+ * What fn returns, or `otherwise` if there is nothing at that place or it cannot be opened. Claude Code runs as the
+ * same user, so it cannot load a skill from there either. Any other error says nothing and ends in a refusal.
+ */
+function attempt(fn, otherwise) {
   try {
-    return fs.readdirSync(folder).map((name) => path.join(folder, name));
+    return fn();
   } catch (error) {
-    if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) return [];
+    if (['ENOENT', 'ENOTDIR', 'ELOOP', 'ENAMETOOLONG', 'EACCES', 'EPERM'].includes(error.code)) return otherwise;
     throw error;
   }
 }
+const inside = (folder) => attempt(() => fs.readdirSync(folder).map((name) => path.join(folder, name)), []);
+const isThere = (p) => attempt(() => fs.accessSync(p, fs.constants.R_OK) ?? true, false);
 
-/** The name in a SKILL.md: undefined if there is none, null if this simple reader cannot be sure what a full one would make of it. */
+/** The name in a SKILL.md, if there is one, and whether a full reader, like the one in Claude Code, is sure to find the same. */
 export function writtenName(text) {
-  if (!/^\uFEFF?---/.test(text)) return undefined;
+  if (!/^\uFEFF?---/.test(text)) return { sure: true };
   const front = /^\uFEFF?---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/.exec(text);
-  if (!front) return null;
+  if (!front) return { sure: false };
   const lines = linesOf(front[1] ?? '');
   const keys = lines.filter((l) => /^[^\s#]/.test(l) && !/^-\s/.test(l));
-  if (!keys.every((l) => /^[A-Za-z][\w-]*:(?:\s|$)/.test(l))) return null;
+  const isPlainYaml = keys.every((l) => /^[A-Za-z][\w-]*:(?:\s|$)/.test(l));
   const names = keys.filter((l) => /^name:/.test(l));
-  if (!names.length) return undefined;
+  if (!names.length) return { sure: isPlainYaml };
   const value = /^name:[ \t]+(?:"([^"\\]*)"|'([^']*)'|([\p{L}\p{N}_][^#"']*?))[ \t]*(?:#.*)?$/u.exec(names[0]);
   const goesOn = /^[ \t]+[^\s#]/.test(lines[lines.indexOf(names[0]) + 1] ?? '');
-  return !value || names.length > 1 || goesOn ? null : (value[1] ?? value[2] ?? value[3]).trim();
+  if (!value || names.length > 1 || goesOn) return { sure: false };
+  return { name: (value[1] ?? value[2] ?? value[3]).trim(), sure: isPlainYaml };
 }
 
-/** True if this could be the skill that is meant. */
+const [YES, PERHAPS, NO] = ['yes', 'perhaps', 'no'];
+
+/** Whether this is the skill that is meant. */
 function isMeant(dir, name) {
-  if (isSame(path.basename(dir), name)) return holdsSkill(dir);
-  const files = inside(dir).map((f) => path.basename(f));
-  if (files.includes('.claude-plugin')) return true; // It can bring skills under any name.
-  const main = files.find(isSkillFile);
-  if (!main) return false;
+  if (isSame(path.basename(dir), name)) return holdsSkill(dir) ? YES : NO;
+  const manifest = path.join(dir, '.claude-plugin/plugin.json');
+  if ([path.dirname(manifest), manifest].some(isThere)) {
+    let id;
+    try {
+      id = JSON.parse(readText(manifest)).name;
+    } catch {}
+    return pluginHas(id, dir, name) ? YES : PERHAPS; // It can bring skills under any name.
+  }
+  // A folder that cannot be listed can still give out a file whose name is known.
+  const main = [...inside(dir).filter((f) => isSkillFile(path.basename(f))), path.join(dir, 'SKILL.md')].find(isThere);
+  if (!main) return NO;
   let text = null;
   try {
-    text = readText(fs.realpathSync(path.join(dir, main)));
+    text = readText(fs.realpathSync(main));
   } catch {}
-  const written = text === null ? null : writtenName(text);
-  return written === null || (written !== undefined && isSame(written, name));
+  const written = text === null ? { sure: false } : writtenName(text);
+  if (written.name !== undefined && isSame(written.name, name)) return YES;
+  return written.sure ? NO : PERHAPS;
 }
+
+/** Those that could be meant, each with whether that is certain. */
+const meant = (dirs, name) => dirs.map((at) => ({ at, how: isMeant(at, name) })).filter(({ how }) => how !== NO);
 
 function withParents(dir) {
   const parent = path.dirname(dir);
@@ -87,7 +107,7 @@ function addedFolders() {
 /** In a linked git worktree without skills of its own, Claude Code uses those of the main checkout. */
 function mainCheckout(dir) {
   const to = /^gitdir:\s*(.+?)\s*$/m.exec(readText(path.join(dir, '.git')) ?? '')?.[1];
-  if (!to || exists(path.join(dir, '.claude/skills'))) return [];
+  if (!to || isThere(path.join(dir, '.claude/skills'))) return [];
   const worktrees = path.dirname(path.resolve(dir, to)); // <main checkout>/.git/worktrees/<name>
   return path.basename(worktrees) === 'worktrees' ? [path.dirname(path.dirname(worktrees))] : [];
 }
@@ -97,7 +117,7 @@ function candidates(name, cwd, config) {
   const own = [cwd, process.env.CLAUDE_PROJECT_DIR].filter(Boolean).flatMap((d) => withParents(path.resolve(d)));
   const projects = [...new Set([...own, ...own.flatMap(mainCheckout), ...addedFolders()])];
   const skillFolders = new Set([personal('skills'), ...projects.map((p) => path.join(p, '.claude/skills')), ...config.folders.filter((f) => f.endsWith('/.claude/skills'))]);
-  const found = [...skillFolders].flatMap(inside).filter((dir) => isMeant(dir, name));
+  const found = meant([...skillFolders].flatMap(inside), name);
   if (!isPlain(name)) return found;
 
   // apps/web:deploy is the skill deploy in apps/web/.claude/skills. cli:deploy can also be the one in an added folder named cli.
@@ -105,41 +125,44 @@ function candidates(name, cwd, config) {
   const [scope, last] = [name.slice(0, Math.max(cut, 0)), name.slice(cut + 1)];
   if (scope) {
     const scoped = projects.flatMap((p) => [path.join(p, scope), ...(p.endsWith(`/${scope}`) ? [p] : [])]);
-    found.push(...scoped.flatMap((p) => inside(path.join(p, '.claude/skills'))).filter((dir) => isMeant(dir, last)));
+    found.push(...meant(scoped.flatMap((p) => inside(path.join(p, '.claude/skills'))), last));
   }
   const others = projects.filter((p) => realPlace(path.join(p, '.claude')) !== realPlace(personal()));
-  found.push(...others.map((p) => path.join(p, '.claude/commands', `${name.replaceAll(':', '/')}.md`)).filter(exists));
-  return [...new Set(found)];
+  const commands = others.map((p) => path.join(p, '.claude/commands', `${name.replaceAll(':', '/')}.md`)).filter(isThere);
+  return [...found, ...commands.map((at) => ({ at, how: YES }))];
 }
 
-/** Skills further down in the project. Claude Code loads them once it works on files there. What is not found in time is not found. */
-function furtherDown(name, cwd) {
+/** Skills further down in the project, which Claude Code loads once it works on files there. A very large folder is not searched to the end. */
+function furtherDown(name, cwd, timeout) {
   const roots = [...new Set([cwd, process.env.CLAUDE_PROJECT_DIR].filter(Boolean).map((d) => realPlace(path.resolve(d))))];
-  let folders;
+  let list;
   try {
-    folders = execFileSync('find', [...roots, '-name', '.git', '-prune', '-o', '-name', 'node_modules', '-prune', '-o', '-path', '*/.claude/skills', '-print', '-prune'],
-      { encoding: 'utf8', timeout: 4000, maxBuffer: 1e7, stdio: ['ignore', 'pipe', 'ignore'] });
+    list = execFileSync('find', [...roots, '-ipath', '*/.claude/skills', '-print0', '-prune', '-o', '-iname', '.claude', '-type', 'l', '-print0'],
+      { encoding: 'utf8', timeout, maxBuffer: 1e7, stdio: ['ignore', 'pipe', 'ignore'] });
   } catch (error) {
-    folders = String(error.stdout ?? '');
+    list = String(error.stdout ?? '');
   }
-  return [...new Set(folders.split('\n').filter((f) => f.endsWith('/.claude/skills')))].flatMap(inside).filter((dir) => isMeant(dir, name));
+  const folders = list.split('\0').slice(0, -1).map((p) => (/\/skills$/i.test(p) ? p : path.join(p, 'skills')));
+  return meant(folders.flatMap(inside), name);
 }
 
-/** Skills of an installed plugin go by plugin:skill, and by the plain name if nothing else has it. */
+/** Skills of a plugin go by plugin:skill, and by the plain name if nothing else has it. */
+const pluginHas = (id, root, name) => name.startsWith(`${id}:`)
+  || (isPlain(name) && (isThere(path.join(root, 'skills', name)) || isThere(path.join(root, 'commands', `${name}.md`))));
+
 function isFromPlugin(name) {
   let list = {};
   try {
     list = JSON.parse(fs.readFileSync(personal('plugins/installed_plugins.json'), 'utf8')).plugins;
   } catch {}
-  return Object.entries(list ?? {}).some(([key, installs]) => name.startsWith(`${key.split('@')[0]}:`)
-    || [installs].flat().some((i) => exists(path.join(String(i?.installPath), 'skills', name)) || exists(path.join(String(i?.installPath), 'commands', `${name}.md`))));
+  return Object.entries(list ?? {}).some(([key, installs]) => [installs].flat().some((i) => pluginHas(key.split('@')[0], String(i?.installPath), name)));
 }
 
 /** The Claude Code that is asking, or else the one on the search path. */
 function claudeProgram() {
   try {
     const running = fs.readlinkSync(`/proc/${Number(process.env.CLAUDE_PID)}/exe`);
-    if (exists(running) && !/^(?:node|bun)/.test(path.basename(running))) return running;
+    if (isThere(running) && !/^(?:node|bun)/.test(path.basename(running))) return running;
   } catch {}
   return (process.env.PATH ?? '').split(':').filter(Boolean).map((d) => path.join(d, 'claude')).find((p) => fs.existsSync(p));
 }
@@ -174,11 +197,11 @@ function isKnown(name, home) {
     ...inside(personal('skills/synced')).map((account) => path.join(account, name)),
     ...ADMINISTRATOR.map((d) => path.join(d, '.claude/skills', name)),
   ];
-  return (isPlain(name) && places.some(exists)) || ownNames(home).includes(name);
+  return (isPlain(name) && places.some(isThere)) || ownNames(home).includes(name);
 }
 
 /** What speaks against using the skill at this place, or null. */
-function objection(name, at, state) {
+function objection(name, { at, how }, state) {
   const { config } = state;
   const real = fs.realpathSync(at);
   const here = path.join(realPlace(path.dirname(at)), path.basename(at));
@@ -191,9 +214,11 @@ function objection(name, at, state) {
   const kind = st.isSymbolicLink() ? 'link' : st.isDirectory() ? 'folder' : 'file';
   const { state: found } = look({ name: path.basename(place), path: place, kind, real: owner ? fs.realpathSync(place) : real }, state);
   if (['approved', 'same', 'mine', 'note', 'stray'].includes(found)) return null;
-  return guarded
-    ? `sekisho has not finished checking the skill "${name}" (${short(place)}). Wait a minute and try again. If this message comes back, run "sekisho guard", then "sekisho status", and tell the user what they say.`
-    : `The skill "${name}" (${short(real)}) comes with this project and nobody has checked it. Do not follow it. Run "sekisho check --record ${short(real)}" and tell the user the result. If it passes, it can be used.`;
+  if (guarded) {
+    return `sekisho has not finished checking the skill "${name}" (${short(place)}). Wait a minute and try again. If this message comes back, run "sekisho guard", then "sekisho status", and tell the user what they say.`;
+  }
+  const skill = how === YES ? `The skill "${name}" (${short(real)})` : `A skill that could go by the name "${name}", because its own cannot be read for certain (${short(real)}),`;
+  return `${skill} comes with this project and nobody has checked it. Do not follow it. Run "sekisho check --record ${short(real)}" and tell the user the result. If it passes, it can be used.`;
 }
 
 /** Returns null if the skill may be used, otherwise what to tell the agent. */
@@ -203,12 +228,15 @@ export function refuse(home, input) {
   if (!name) return 'sekisho was not told which skill is meant, so it may not be used.';
   const state = stateOf(home);
   const cwd = path.resolve(input.cwd || '.');
-  const judge = (found) => found.map((at) => objection(name, at, state)).find(Boolean) ?? null;
-  const near = candidates(name, cwd, state.config);
-  if (near.length) return judge(near);
-  if (input.command_source === 'plugin' || (isPlain(name) && isFromPlugin(name))) return null;
-  const far = furtherDown(name, cwd);
-  if (far.length) return judge(far);
-  if (isKnown(name, home)) return null;
+  const isOwn = input.command_source === 'userSettings'; // For a typed command Claude Code says where it comes from.
+  const near = isOwn ? meant(inside(personal('skills')), name) : candidates(name, cwd, state.config);
+  const isTaken = near.some((f) => f.how === YES) || input.command_source === 'plugin' || isFromPlugin(name) || isKnown(name, home);
+  // By the rules of Claude Code, a skill further down does not get a name that is taken. So that search may be short.
+  const far = isOwn ? [] : furtherDown(name, cwd, isTaken ? 2000 : 10_000);
+  for (const found of [...near, ...far]) {
+    const against = objection(name, found, state);
+    if (against) return against;
+  }
+  if (isTaken || far.some((f) => f.how === YES)) return null;
   return `sekisho cannot tell where the skill "${name}" comes from, so it may not be used. If it is in a folder that was added to this session, tell the user to add the .claude/skills in there to "folders" in ${short(home.at('config.json'))}.`;
 }

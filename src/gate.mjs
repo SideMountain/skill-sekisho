@@ -21,7 +21,7 @@ const TIMES = {
   quietMax: 5 * MINUTE,
   retry: [MINUTE, 5 * MINUTE, 15 * MINUTE, 60 * MINUTE], // when no reviewer could answer
   pause: MINUTE, // when a check broke off with an error
-  error: 5000, // when something could not be looked at or moved
+  error: 5000, // when something could not be looked at or moved. From the third time on, a minute
   claim: 45 * MINUTE,
 };
 const CHECKS_PER_HOUR = 6;
@@ -119,6 +119,7 @@ export function createGate(home, { check = fullCheck, times = {}, say = () => {}
   const running = new Map(); // contents and what they are compared with -> check in progress
   const broken = new Map(); // held id or entry path -> check that broke off with an error, not started again until later
   const busy = new Set();
+  let failures = new Map(); // path -> passes in a row in which it could not be looked at or moved
   let fineFor = '';
 
   /** Adds an approval to the list without saving it. With `here`, it counts at this place alone. */
@@ -206,9 +207,12 @@ export function createGate(home, { check = fullCheck, times = {}, say = () => {}
     const remember = (memo, entry, stamp, newest) => (now - newest > 1000 ? memo.set(entry.path, stamp) : (unsure = true));
 
     const state = stateOf(home, held);
+    const before = failures;
+    failures = new Map();
     const failed = (what, error) => {
       errors.push({ path: what, message: error.message });
-      soon(T.error);
+      failures.set(what, (before.get(what) ?? 0) + 1);
+      soon(failures.get(what) < 3 ? T.error : MINUTE);
     };
     for (const [key, { until, ...error }] of broken) {
       if (until <= now) broken.delete(key);
@@ -485,22 +489,32 @@ export function createGate(home, { check = fullCheck, times = {}, say = () => {}
     return (await run({ item })) ?? held.get(item.id);
   }
 
-  /** Approves what is installed now without checking it. The list is written at the end, whole or not at all. */
+  /**
+   * Approves what is installed now without checking it. A skill that cannot be read is left out and named. Any other
+   * error ends the whole thing before the list is written, because every skill missing in the list would be moved out.
+   */
   const baseline = () => home.withLock(() => {
     const config = home.config();
     const items = held.list();
     const approvals = { contents: new Map(), places: new Map() };
+    const read = (entry) => {
+      if (entry.error) throw entry.error;
+      const tree = readTree(entry.real);
+      if (!tree.complete && !config.mine.some((m) => under(m, entry.real))) throw new Error(tree.problems[0].message);
+      const all = tree.runtime.length ? readTree(entry.real, { runtime: true }) : tree;
+      return all.complete ? all : tree;
+    };
     const found = listEntries(config).filter((e) => !items.some((i) => i.from === e.path)).map((entry) => {
+      if (entry.error && config.folders.includes(entry.path)) throw entry.error; // Nobody knows what is in there.
+      let tree = null;
+      let problem;
       try {
-        if (entry.error) throw entry.error;
-        const tree = readTree(entry.real);
-        const packages = tree.runtime.length ? readTree(entry.real, { runtime: true }) : tree;
-        const approved = tree.complete || config.mine.some((m) => under(m, entry.real));
-        if (approved) enter(approvals, packages.complete ? packages : tree, entry, ALREADY_THERE);
-        return { ...entry, approved, problem: tree.problems[0]?.message };
+        tree = read(entry);
       } catch (error) {
-        return { ...entry, approved: false, problem: error.message };
+        problem = error.message;
       }
+      if (tree) enter(approvals, tree, entry, ALREADY_THERE);
+      return { ...entry, approved: Boolean(tree), problem };
     });
     home.saveApprovals(approvals);
     return found;

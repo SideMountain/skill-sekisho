@@ -6,6 +6,7 @@ import { check, newHolds } from '../src/check.mjs';
 import { noteFor } from '../src/held.mjs';
 import { ReviewerUnavailable } from '../src/review.mjs';
 import { readTree } from '../src/tree.mjs';
+import { watch } from '../src/watch.mjs';
 import { failing, reviewer, setup, skillMd, write } from './helpers.mjs';
 
 const isNote = (s, folder, name) => s.read(folder, name, 'SKILL.md') === noteFor({ id: name, name });
@@ -345,13 +346,25 @@ test('a list of approved skills that is lost or cut short stops sekisho instead 
   assert.deepEqual(s.asked, []);
 });
 
-test('the list is written whole or not at all', async (t) => {
+test('the first list is written whole or not at all, whichever write or folder fails', async (t) => {
   const s = setup(t);
   for (const name of ['one', 'two']) write(path.join(s.claude, name), { 'SKILL.md': skillMd(name) });
-  let left = 3;
-  await failing('writeFileSync', () => (left -= 1) < 0, () => assert.rejects(s.gate.baseline(), /fails in this test/));
-  await assert.rejects(s.gate.pass(), /sekisho init/);
+  let writes = 0;
+  await failing('writeFileSync', () => (writes += 1) < 0, () => s.gate.baseline());
+  assert.equal(writes, 4, 'the lock, the files of each skill, the list');
+  const broken = [...Array(writes).keys()].map((n) => ['writeFileSync', () => (writes += 1) === n + 1]);
+  broken.push(['readdirSync', (at) => at === s.claude]);
+  for (const [name, when] of broken) {
+    fs.rmSync(s.home.at('approved.json'), { force: true });
+    writes = 0;
+    await failing(name, when, () => assert.rejects(s.gate.baseline(), /fails in this test/));
+    await assert.rejects(s.gate.pass(), /sekisho init/);
+  }
   assert.ok(s.has(s.claude, 'one/SKILL.md') && s.has(s.claude, 'two/SKILL.md'));
+  assert.deepEqual(s.gate.held.list(), []);
+  await s.gate.baseline();
+  await s.gate.guard();
+  assert.deepEqual(s.asked, []);
 });
 
 test('a skill that could not be put back is tried again, not given up', async (t) => {
@@ -417,6 +430,13 @@ test('one folder that cannot be looked at does not stop the rest', async (t) => 
     write(path.join(s.claude, 'bad'), { 'SKILL.md': skillMd('bad', 'EVIL') });
     await s.gate.guard();
     assert.ok(isNote(s, s.claude, 'bad'));
+
+    const said = [];
+    const watching = watch(s.home, s.gate, { every: 50, say: (e) => said.push(e) });
+    await new Promise((done) => setTimeout(done, 600));
+    watching.stop();
+    assert.deepEqual(said.map((e) => path.basename(e.path)), process.getuid() === 0 ? [] : ['shut'], 'reported once, however often it is tried');
+    if (said.length) assert.ok((await s.gate.pass()).again > 1000, 'and tried less often after a while');
   } finally {
     fs.chmodSync(path.join(s.claude, 'shut'), 0o755);
   }

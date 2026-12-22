@@ -108,6 +108,8 @@ What comes with a project stays refused until you have it checked with `sekisho 
 
 Claude Code tells the hook only a name. If several skills could be meant, all of them have to be approved, and a name that sekisho cannot find is refused. Let through unchecked are the skills of Claude Code itself, of your installed plugins and of your claude.ai account, and your own commands in `~/.claude/commands`.
 
+The hook also looks for skills further down in the project. If you start Claude Code in a very large folder, such as your home folder, each use of a skill takes about two seconds longer.
+
 ## How good is it
 
 I drew 200 cases at random from the 556 that [SkillTrustBench](https://huggingface.co/datasets/cuhk-zhuque/SkillTrustBench) uses for its leaderboard (80 malicious, 40 suspicious, 80 normal) and ran them once, after the prompt and the rules were final. "Stopped" means held or blocked.

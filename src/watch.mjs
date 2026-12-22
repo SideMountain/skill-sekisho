@@ -8,6 +8,7 @@ export function watch(home, gate, { every = EVERY, say = () => {} } = {}) {
   const watchers = new Map(); // folder -> { ino, watcher }
   let timer = null;
   let due = Infinity;
+  let told = new Set(); // errors of the last pass. Each is reported once, for as long as it lasts
   let failed;
   let stopped = false;
 
@@ -50,7 +51,9 @@ export function watch(home, gate, { every = EVERY, say = () => {} } = {}) {
       const { jobs, again, unsure, folders, errors } = await gate.pass();
       if (stopped) return;
       follow(folders);
-      for (const e of errors) say({ event: 'error', ...e });
+      const key = (e) => `${e.path} ${e.message}`;
+      for (const e of errors) if (!told.has(key(e))) say({ event: 'error', ...e });
+      told = new Set(errors.map(key));
       for (const job of jobs) gate.run(job).then(wake);
       home.writeWhole(home.at('watching.json'), JSON.stringify({ pid: process.pid, at: Date.now(), every, watched: watchers.size, errors }));
       plan(Math.min(again, unsure ? 1100 : every));

@@ -3,6 +3,9 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+// Neither follows a link nor waits for a pipe.
+const OPEN = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+
 export const LIMITS = { files: 5000, textBytes: 20_000_000, totalBytes: 300_000_000, depth: 40 };
 
 const starts = (...bytes) => (buf) => bytes.every((b, i) => buf[i] === b);
@@ -73,12 +76,41 @@ const GIT_HISTORY = /^(?:HEAD|index|packed-refs|shallow|description|gc\.log|[A-Z
 // or an approved skill would count as changed after its first use.
 const isRuntime = (abs, name) => name === 'node_modules' || (/^\.?venv$/.test(name) && fs.existsSync(path.join(abs, 'pyvenv.cfg')));
 
-const isSkillFile = (name) => /^skill\.md$/i.test(name);
+export const isSkillFile = (name) => /^skill\.md$/i.test(name);
+
+/** What a path leads to, or undefined if it leads nowhere. */
+function target(p) {
+  try {
+    return fs.statSync(p);
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) return undefined;
+    throw error;
+  }
+}
 
 /** True for a link to a folder somewhere else. */
-function leadsOut(base, abs) {
-  if (!fs.statSync(abs, { throwIfNoEntry: false })?.isDirectory()) return false;
-  return !fs.realpathSync(abs).startsWith(base + path.sep);
+const leadsOut = (base, abs) => Boolean(target(abs)?.isDirectory()) && !fs.realpathSync(abs).startsWith(base + path.sep);
+
+/**
+ * True for compiled Python that Python itself has made here: it names the time and size of the script it comes from,
+ * and it was written after that. Python would run some of the others instead of the script, so they are not left in place.
+ */
+function madeHere(abs) {
+  try {
+    const cache = fs.statSync(abs, { bigint: true });
+    const script = fs.statSync(path.join(path.dirname(path.dirname(abs)), `${path.basename(abs).split('.')[0]}.py`), { bigint: true });
+    const head = Buffer.alloc(16);
+    const fd = fs.openSync(abs, OPEN);
+    try {
+      if (fs.readSync(fd, head, 0, 16, 0) < 16) return false;
+    } finally {
+      fs.closeSync(fd);
+    }
+    return head.readUInt32LE(4) === 0 && BigInt(head.readUInt32LE(8)) === BigInt.asUintN(32, script.mtimeNs / 1_000_000_000n) && BigInt(head.readUInt32LE(12)) === BigInt.asUintN(32, script.size)
+      && cache.mtimeMs >= script.ctimeMs - 2000n && cache.mtimeMs <= cache.ctimeMs + 2000n;
+  } catch {
+    return false;
+  }
 }
 
 /** Lists everything in the folder without opening files or following links. */
@@ -100,8 +132,8 @@ function* walk(base, { depth: deepest = LIMITS.depth, runtime = false } = {}) {
     const here = { ...at, st, rel: rel || (st.isDirectory() ? '' : name), late: late && !loadable };
     if (!st.isDirectory()) {
       if (here.late && !runtime) continue;
-      const cache = st.isFile() && !late && /(^|\/)__pycache__\/[^/]+\.pyc$/.test(rel);
-      yield { ...here, type: cache ? 'cache' : st.isSymbolicLink() ? 'link' : st.isFile() ? 'file' : 'special' };
+      const cache = st.isFile() && /(^|\/)__pycache__\/[^/]+\.pyc$/.test(rel);
+      yield { ...here, type: cache ? (madeHere(abs) ? 'cache' : 'planted') : st.isSymbolicLink() ? 'link' : st.isFile() ? 'file' : 'special' };
       continue;
     }
     const isLate = late || (rel !== '' && isRuntime(abs, name));
@@ -132,8 +164,7 @@ function* walk(base, { depth: deepest = LIMITS.depth, runtime = false } = {}) {
 }
 
 function hashFile(abs, keep) {
-  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
-  const fd = fs.openSync(abs, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  const fd = fs.openSync(abs, OPEN);
   try {
     if (!fs.fstatSync(fd).isFile()) throw new Error('changed while it was being read');
     const hash = createHash('sha256');
@@ -166,13 +197,15 @@ function readLink(base, abs) {
  *
  * Folders that package managers fill are only named in `runtime`. With `runtime: true`
  * their files are read as well. They count in `everything`, not in `digest`. `history`
- * names the .git folders with history in them.
+ * names the .git folders with history in them. `caches` lists compiled Python, which counts
+ * nowhere because every run makes it again. `planted` lists those that no run here has made.
  */
 export function readTree(root, { runtime: withRuntime = false, ...limits } = {}) {
   const max = { ...LIMITS, ...limits };
   const base = fs.realpathSync(root);
   const files = [];
   const caches = [];
+  const planted = [];
   const runtime = [];
   const problems = [];
   const history = new Set(); // the .git folders that have some
@@ -183,7 +216,10 @@ export function readTree(root, { runtime: withRuntime = false, ...limits } = {})
   for (const { abs, rel, st, type, late, problem: trouble } of walk(base, { depth: max.depth, runtime: withRuntime })) {
     newest = Math.max(newest, st?.ctimeMs ?? 0);
     if (trouble) problem(rel, trouble);
-    else if (type === 'cache') caches.push(rel);
+    else if (type === 'cache' || type === 'planted') {
+      caches.push(rel);
+      if (type === 'planted') planted.push(rel);
+    }
     else if (type === 'runtime') runtime.push(rel);
     else if (type === 'history') history.add(rel);
     else if (type === 'link') files.push({ path: rel, kind: 'link', late, ...readLink(base, abs) });
@@ -219,7 +255,7 @@ export function readTree(root, { runtime: withRuntime = false, ...limits } = {})
     return hash.digest('hex');
   };
   return {
-    root: base, files, caches, runtime, history: [...history], problems, newest,
+    root: base, files, caches, planted, runtime, history: [...history], problems, newest,
     complete: problems.length === 0,
     digest: digest(files.filter((f) => !f.late)),
     everything: digest(files),
@@ -227,11 +263,11 @@ export function readTree(root, { runtime: withRuntime = false, ...limits } = {})
 }
 
 /** A cheap fingerprint from names, sizes and times: tells whether the contents have to be read again. */
-export function stampTree(root) {
+export function stampTree(root, { runtime = false } = {}) {
   const hash = createHash('sha256');
   const folders = [];
   let newest = 0;
-  for (const { abs, rel, st, type, late, git, problem } of walk(fs.realpathSync(root))) {
+  for (const { abs, rel, st, type, late, git, problem } of walk(fs.realpathSync(root), { runtime })) {
     if (type === 'cache' || type === 'history') continue;
     if (type === 'folder' && !late && (git === null || path.basename(abs) === 'hooks')) folders.push(abs);
     if (type === 'folder' && late) continue;
@@ -241,16 +277,21 @@ export function stampTree(root) {
   return { stamp: hash.digest('hex'), folders, newest };
 }
 
+export const isPlugin = (rel) => /(^|\/)\.claude-plugin\/plugin\.json$/i.test(rel);
+
+/** True if this very folder is a skill, or a plugin as far as Claude Code is concerned, and not just a folder with some in it. */
+export const isSkillItself = (dir) => Boolean(target(dir)?.isDirectory()) && fs.readdirSync(dir).some((name) => isSkillFile(name) || name === '.claude-plugin');
+
 /** True if an agent could load something from here. When in doubt, true. */
 export function holdsSkill(p, limit = 3000) {
-  const st = fs.statSync(p, { throwIfNoEntry: false });
+  const st = target(p);
   if (!st) return false;
   if (st.isFile()) return isSkillFile(path.basename(p));
   let seen = 0;
   for (const { abs, rel, type, problem } of walk(fs.realpathSync(p), { depth: 12 })) {
     if (problem || (seen += 1) > limit) return true;
-    if (['file', 'link'].includes(type) && isSkillFile(path.basename(rel))) return true;
-    if (type === 'link' && fs.statSync(abs, { throwIfNoEntry: false })?.isDirectory()) return true;
+    if (['file', 'link'].includes(type) && (isSkillFile(path.basename(rel)) || isPlugin(rel))) return true;
+    if (type === 'link' && target(abs)?.isDirectory()) return true;
   }
   return false;
 }

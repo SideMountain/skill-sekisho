@@ -9,7 +9,7 @@ import { fetchSkills } from './fetch.mjs';
 import { SELFTEST, createGate, listEntries } from './gate.mjs';
 import { safeName } from './held.mjs';
 import { refuse } from './hook.mjs';
-import { DEFAULTS, SetupProblem, alive, exists, expand, openHome, realPlace, short } from './home.mjs';
+import { DEFAULTS, SetupProblem, alive, exists, expand, identity, openHome, readText, realPlace, short } from './home.mjs';
 import { ReviewerUnavailable } from './review.mjs';
 import { reveal } from './rules.mjs';
 import * as service from './service.mjs';
@@ -37,11 +37,19 @@ Exit codes: 0 passed or fine, 2 held for a person to decide, 3 blocked, 4 could 
 `;
 
 const SCRIPT = fileURLToPath(new URL('../bin/sekisho.mjs', import.meta.url));
-const CODES = { pass: 0, installed: 0, hold: 2, block: 3, waiting: 4, checking: 4, moving: 4, damaged: 1 };
-const WORDS = { pass: 'PASSED', installed: 'INSTALLED', hold: 'HELD', block: 'BLOCKED', waiting: 'NOT CHECKED YET', checking: 'BEING CHECKED', moving: 'BEING CHECKED', damaged: 'DAMAGED RECORD' };
+const CODES = { pass: 0, installed: 0, hold: 2, block: 3, waiting: 4, checking: 4, moving: 4, returning: 4, damaged: 1, gone: 1 };
+const WORDS = {
+  pass: 'PASSED', installed: 'INSTALLED', hold: 'HELD', block: 'BLOCKED', waiting: 'NOT CHECKED YET', checking: 'BEING CHECKED', moving: 'BEING CHECKED',
+  returning: 'BEING PUT BACK', damaged: 'DAMAGED RECORD', gone: 'APPROVED OR DROPPED BY SOMEBODY ELSE',
+};
 
-const out = (text = '') => process.stdout.write(`${text}\n`);
-const err = (text) => process.stderr.write(`${text}\n`);
+const hex = (c) => c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0');
+/** The last stop before the terminal. Names, addresses and error messages can come from a skill as well. */
+const visible = (text) => String(text).replace(/[\t\r]/g, ' ')
+  .replace(/[\x00-\x09\x0B-\x1F\x7F-\x9F\u061C\u200E\u200F\u2028-\u202E\u2060-\u206F\uFEFF\u{E0000}-\u{E007F}]/gu, (c) => `⟦U+${hex(c)}⟧`);
+const out = (text = '') => process.stdout.write(`${visible(text)}\n`);
+const err = (text) => process.stderr.write(`${visible(text)}\n`);
+const outJson = (value, indent) => out(JSON.stringify(value, null, indent).replace(/[\x7F-\x9F\u061C\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF]|\uDB40[\uDC00-\uDFFF]/g, (c) => c.split('').map((unit) => `\\u${hex(unit)}`).join('')));
 /** Text from a skill or a reviewer: one line, nothing invisible, nothing a terminal would act on. */
 const clean = (s, max = 400) => {
   const line = reveal(String(s ?? '')).replace(/\s+/g, ' ').trim();
@@ -67,7 +75,7 @@ function describe(result, indent = '  ') {
 const headline = (state, name, more = '') => `${WORDS[state] ?? state}  ${clean(name, 80)}${more ? `  ${more}` : ''}`;
 
 function nextSteps(item) {
-  if (item.state === 'waiting') return `  sekisho tries again by itself. To try now: sekisho guard`;
+  if (['waiting', 'checking', 'moving', 'returning'].includes(item.state)) return '  sekisho tries again by itself. To try now: sekisho guard';
   return `  Held copy: ${short(path.join(item.folder, 'skill'))}\n  To install it anyway: sekisho approve ${item.id} --reason "..."\n  To give it up: sekisho drop ${item.id}`;
 }
 
@@ -85,18 +93,28 @@ function printEvent({ event, item, path: p, message }) {
   else out(headline(item.state, item.name, clean(item.result?.findings?.[0]?.why ?? '', 160)));
 }
 
+/** Moving a skill out in one step only works within one file system. */
+function needOneFileSystem(home, folders) {
+  const { dev } = fs.statSync(home.root);
+  const other = folders.filter((f) => exists(f) && fs.statSync(f).dev !== dev);
+  if (other.length) throw new Error(`skills cannot be moved from ${other.map(short).join(', ')} to ${short(home.root)}, because that is another file system. Set SEKISHO_HOME to a folder on the same one`);
+}
+
 async function init(home, { folder = [], mine = [] }) {
   home.create();
   let config;
   if (exists(home.at('config.json'))) {
     if (folder.length || mine.length) throw new Error(`already set up. Change ${short(home.at('config.json'))} instead`);
     config = home.config();
+    needOneFileSystem(home, config.folders);
     try {
-      home.ledger();
+      home.approvals();
       out(`Already set up. Settings: ${short(home.at('config.json'))}`);
       return 0;
-    } catch {
-      out('The list of approved skills is missing, so what is installed now is approved again.');
+    } catch (error) {
+      if (!(error instanceof SetupProblem)) throw error;
+      if (exists(home.at('approved.json'))) fs.renameSync(home.at('approved.json'), home.at(`approved.damaged-${Date.now()}.json`));
+      out('The list of approved skills is missing or damaged, so what is installed now is approved again.');
     }
   } else {
     // A skill folder is created if its agent is there, because only an existing folder can be watched from the first moment.
@@ -104,6 +122,7 @@ async function init(home, { folder = [], mine = [] }) {
     const folders = folder.length ? [...new Set(folder.map(expand))] : known;
     if (!folders.length) throw new Error('found no agent on this computer. Name its skill folder: sekisho init --folder PATH');
     for (const f of folders) fs.mkdirSync(f, { recursive: true });
+    needOneFileSystem(home, folders);
     const onPath = (name) => (process.env.PATH ?? '').split(':').some((d) => d && fs.existsSync(path.join(d, name)));
     const reviewers = DEFAULTS.reviewers.filter((r) => onPath(r.type));
     const first = ['~/.agents/skills', '~/.codex/skills', '~/.claude/skills'].map(expand).find((f) => folders.includes(f)) ?? folders[0];
@@ -115,7 +134,7 @@ async function init(home, { folder = [], mine = [] }) {
   const left = found.filter((e) => !e.approved);
   out(`Skill folders: ${config.folders.map(short).join(', ')}`);
   out(`Already installed, approved without a check: ${found.length - left.length}`);
-  for (const e of left) out(`Not approved, because it cannot be read in full (${clean(e.problems[0].message)}): ${short(e.path)}`);
+  for (const e of left) out(`Not approved, because it cannot be read in full (${clean(e.problem)}): ${short(e.path)}`);
   out(config.reviewers.length
     ? `Reviewers, in this order: ${config.reviewers.map((r) => [r.type, r.model].filter(Boolean).join(' ')).join(', ')}`
     : 'Found neither claude nor codex. Without a reviewer nothing passes by itself. See "reviewers" in the README.');
@@ -125,6 +144,7 @@ async function init(home, { folder = [], mine = [] }) {
 
 async function checkPaths(home, paths, { 'rules-only': rulesOnly, record, json }) {
   if (!paths.length) throw new Error('name at least one skill folder');
+  if (rulesOnly && record) throw new Error('--record needs a full check. With --rules-only nobody reads the text');
   let config;
   try {
     config = home.config();
@@ -136,11 +156,14 @@ async function checkPaths(home, paths, { 'rules-only': rulesOnly, record, json }
   for (const p of paths) {
     const at = path.resolve(p);
     if (!fs.existsSync(at)) throw new Error(`there is nothing at ${p}`);
-    if (!holdsSkill(at)) {
+    const isCommand = /\.md$/i.test(at) && fs.statSync(at).isFile(); // a command for Claude Code
+    if (!isCommand && !holdsSkill(at)) {
       if (paths.length > 1) continue;
       throw new Error(`there is no SKILL.md in ${p}`);
     }
     const name = path.basename(at);
+    const entry = { name, path: path.join(realPlace(path.dirname(at)), name), real: fs.realpathSync(at) };
+    entry.as = identity(entry.path, entry.real); // Taken before reading, so that another folder put there meanwhile is not the approved one.
     const tree = readTree(at, { runtime: true });
     const held = record && createGate(home).held.list().find((i) => i.everything === tree.everything && ['hold', 'block'].includes(i.state));
     if (held) throw new Error(`this has been stopped before. See: sekisho show ${held.id}`);
@@ -153,9 +176,9 @@ async function checkPaths(home, paths, { 'rules-only': rulesOnly, record, json }
     }
     codes.push(CODES[result.outcome]);
     if (record && result.outcome === 'pass' && tree.complete) {
-      await createGate(home).record(tree, { name, path: path.join(realPlace(path.dirname(at)), name), real: fs.realpathSync(at) }, 'checked', { by: result.by });
+      await createGate(home).record(tree, entry, 'checked', { by: result.by });
     }
-    if (json) out(JSON.stringify({ name, path: at, ...result }));
+    if (json) outJson({ name, path: at, ...result });
     else {
       out(headline(result.outcome, name));
       out(describe(result));
@@ -187,12 +210,13 @@ async function add(home, [source], { skill = [], all, ref }) {
     chosen.sort((a, b) => b.dir.length - a.dir.length);
     out(`From ${got.from}${got.commit ? ` at ${got.commit.slice(0, 12)}` : ''}: checking ${chosen.length === 1 ? clean(chosen[0].name, 80) : `${chosen.length} skills`} ...`);
     const gate = createGate(home);
-    const items = await Promise.all(chosen.map((s) => gate.add(s.dir, { name: s.name, path: path.join(realPlace(to), safeName(s.name)) }, { source: got.from, commit: got.commit, links: config.install.links.map(expand) })));
+    const details = { source: got.from, commit: got.commit, links: config.install.links.map(expand) };
+    const items = await Promise.all(chosen.map(async (s) => (await gate.add(s.dir, { name: s.name, path: path.join(realPlace(to), safeName(s.name)) }, details)) ?? { name: s.name, state: 'gone' }));
     for (const item of items) {
       out(headline(item.state, item.name, item.state === 'installed' ? short(item.from) : ''));
       out(describe(item.result ?? {}));
       if (item.state === 'installed') printLinks(item);
-      else out(nextSteps(withFolder(home, item)));
+      else if (item.state !== 'gone') out(nextSteps(withFolder(home, item)));
       out();
     }
     return worst(items.map((i) => CODES[i.state]));
@@ -226,16 +250,18 @@ async function guard(home, { 'dry-run': dry }) {
 function status(home, { json }) {
   const watching = watcherState(home);
   const gate = createGate(home);
-  const skills = gate.survey().map(({ name, path: p, state }) => ({ name, path: p, state }));
+  const survey = gate.survey();
+  const skills = survey.map(({ name, path: p, state }) => ({ name, path: p, state }));
   const items = gate.held.list();
   const open = skills.filter((e) => ['new', 'changed', 'late', 'replaced'].includes(e.state));
-  const errors = watching?.errors ?? [];
+  const errors = [...(watching?.errors ?? []), ...survey.filter((e) => e.state === 'error').map((e) => ({ path: e.path, message: e.message }))]
+    .filter((e, i, all) => all.findIndex((x) => x.path === e.path) === i);
   const healthy = Boolean(watching) && !open.length && !errors.length;
   if (json) {
-    out(JSON.stringify({
+    outJson({
       healthy, watching: Boolean(watching), lastLook: watching ? new Date(watching.at).toISOString() : null, folders: home.config().folders, skills, errors,
       held: items.map((i) => ({ id: i.id, name: i.name, state: i.state, from: i.from, since: i.since, why: clean(i.result?.findings?.[0]?.why ?? i.result?.unavailable ?? '') })),
-    }, null, 2));
+    }, 2);
     return healthy ? 0 : 1;
   }
   out(watching ? `Watching. Last look ${Math.round((Date.now() - watching.at) / 1000)} seconds ago.` : 'NOT WATCHING. New skills are not checked. Run: sekisho start');
@@ -256,7 +282,7 @@ function heldItem(home, name) {
 
 function show(home, [name], { json }) {
   const item = heldItem(home, name);
-  if (json) out(JSON.stringify(item, null, 2));
+  if (json) outJson(item, 2);
   else {
     out(headline(item.state, item.id));
     out(`  Was at: ${short(item.from ?? '')}${item.source ? `\n  Came from: ${clean(item.source)}${item.commit ? ` at ${item.commit}` : ''}` : ''}`);
@@ -304,7 +330,7 @@ async function selftest(home) {
     const began = Date.now();
     fs.mkdirSync(place);
     fs.writeFileSync(path.join(place, 'SKILL.md'), text);
-    const now = () => (exists(path.join(place, 'SKILL.md')) ? fs.readFileSync(path.join(place, 'SKILL.md'), 'utf8') : '');
+    const now = () => readText(path.join(place, 'SKILL.md'));
     while (now() === text && Date.now() - began < 90_000) await sleep(100);
     const stopped = now() !== text;
     const seconds = ((Date.now() - began) / 1000).toFixed(1);
@@ -323,7 +349,9 @@ async function selftest(home) {
 
 async function hook(home, { settings }) {
   if (settings) {
-    const run = { type: 'command', command: `"${process.execPath}" "${SCRIPT}" hook`, timeout: 30, onFailure: 'block' };
+    const quote = (s) => `'${s.replaceAll("'", "'\\''")}'`;
+    const where = process.env.SEKISHO_HOME ? `SEKISHO_HOME=${quote(home.root)} ` : '';
+    const run = { type: 'command', command: `${where}${quote(process.execPath)} ${quote(SCRIPT)} hook`, timeout: 30, onFailure: 'block' };
     out(JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Skill', hooks: [run] }], UserPromptExpansion: [{ hooks: [run] }] } }, null, 2));
     return 0;
   }
@@ -345,8 +373,8 @@ const many = { type: 'string', multiple: true };
 const COMMANDS = {
   init: [{ folder: many, mine: many }, (home, _, o) => init(home, o)],
   start: [{}, async (home) => {
-    home.config();
-    home.ledger();
+    needOneFileSystem(home, home.config().folders);
+    home.approvals();
     if (!service.supported()) throw new Error('this needs Linux with systemd. Elsewhere, keep "sekisho watch" running');
     const file = service.start(SCRIPT);
     for (let n = 0; !watcherState(home); n += 1) {

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SCHEMA, SYSTEM, wellFormed } from './prompt.mjs';
-import { reveal } from './rules.mjs';
+import { linesOf, reveal } from './rules.mjs';
 
 export const CHUNK_CHARS = 240_000;
 export const MAX_CHARS = 1_200_000;
@@ -23,16 +23,19 @@ export function buildRequests(name, tree, asks, { chunkChars = CHUNK_CHARS, skip
   let used = 0;
   for (const f of texts) {
     let part = [];
-    const flush = () => {
-      if (part.length) chunks.at(-1).push({ file: f.path, body: part.join('\n') });
+    let from = 1;
+    const flush = (to) => {
+      if (part.length) chunks.at(-1).push({ file: f.path, body: part.join('\n'), from, to });
       part = [];
     };
-    f.text.split(/\r\n|\n/).forEach((raw, i) => {
+    const lines = linesOf(f.text);
+    lines.forEach((raw, i) => {
       // One very long line would otherwise be a chunk of its own size.
       for (let at = 0; at === 0 || at < raw.length; at += chunkChars / 2) {
         const line = `${i + 1}| ${reveal(raw.slice(at, at + chunkChars / 2))}`;
         if (used + line.length > chunkChars && used > 0) {
-          flush();
+          flush(at ? i + 1 : i);
+          from = i + 1;
           chunks.push([]);
           used = 0;
         }
@@ -40,7 +43,7 @@ export function buildRequests(name, tree, asks, { chunkChars = CHUNK_CHARS, skip
         used += line.length + 1;
       }
     });
-    flush();
+    flush(lines.length);
   }
 
   const about = (f) => (skip.has(f.path) ? 'the same as in the version that was approved before, not shown' : f.kind === 'text' ? `text, ${f.size} bytes` : f.label ?? f.kind);
@@ -50,8 +53,8 @@ export function buildRequests(name, tree, asks, { chunkChars = CHUNK_CHARS, skip
   return chunks.map((parts, i) => {
     const receipt = randomBytes(6).toString('hex');
     const mark = randomBytes(6).toString('hex');
-    const here = new Set(parts.map((p) => p.file));
-    const questions = asks.map((a) => ({ ...a, where: a.where.filter((w) => here.has(w.file)) })).filter((a) => a.where.length);
+    const isHere = (w) => parts.some((p) => p.file === w.file && p.from <= w.line && w.line <= p.to);
+    const questions = asks.map((a) => ({ ...a, where: a.where.filter(isHere).slice(0, 8) })).filter((a) => a.where.length);
     const user = [
       `Receipt code: ${receipt}`,
       `Folder name: ${reveal(name)}`,
@@ -69,14 +72,17 @@ export function buildRequests(name, tree, asks, { chunkChars = CHUNK_CHARS, skip
 
 const squash = (s) => s.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
 
-/** A quote counts only if the words are really in that file. */
-export function quoteIsReal(tree, concern) {
-  const file = tree.files.find((f) => f.kind === 'text' && (f.path === concern.file || reveal(f.path) === concern.file))
-    ?? tree.files.find((f) => f.kind === 'text' && f.path.endsWith(`/${concern.file}`));
-  if (!file) return false;
+/** Finds the words a reviewer quoted. Returns the file and line they are really in, or null if they are not in that file. */
+export function locate(tree, { file: named, line, quote }) {
+  const texts = tree.files.filter((f) => f.kind === 'text');
+  const file = texts.find((f) => f.path === named || reveal(f.path) === named) ?? texts.find((f) => f.path.endsWith(`/${named}`));
+  const parts = quote.replace(/^\s*\d+\|\s?/, '').split(/…|\.{3,}/).map(squash).filter((p) => p.length >= 6);
+  if (!file || !parts.length) return null;
   const body = squash(reveal(file.text));
-  const parts = concern.quote.replace(/^\s*\d+\|\s?/, '').split(/…|\.{3,}/).map(squash).filter((p) => p.length >= 6);
-  return parts.length > 0 && parts.every((p) => body.includes(p));
+  if (!parts.every((p) => body.includes(p))) return null;
+  const lines = linesOf(file.text);
+  const isIn = (text) => text !== undefined && squash(reveal(text)).includes(parts[0]);
+  return { file: file.path, line: isIn(lines[line - 1]) ? line : lines.findIndex(isIn) + 1 || line };
 }
 
 export class ReviewerUnavailable extends Error {}
@@ -122,7 +128,8 @@ function parseObject(raw) {
   }
 }
 
-const cleanEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CLAUDECODE|CLAUDE_CODE_(?!OAUTH|USE_)\w+)$/.test(k)));
+/** Without the variables that tell a program it was started by Claude Code. */
+export const cleanEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CLAUDECODE|CLAUDE_CODE_(?!OAUTH|USE_)\w+)$/.test(k)));
 
 const CODEX_OFF = ['shell_tool', 'unified_exec', 'shell_snapshot', 'apps', 'plugins', 'image_generation', 'browser_use', 'browser_use_external',
   'in_app_browser', 'computer_use', 'multi_agent', 'multi_agent_v2', 'goals', 'sleep_tool', 'view_image', 'tool_suggest', 'code_mode', 'code_mode_host', 'hooks', 'memories'];
@@ -204,7 +211,11 @@ export function judge(tree, request, reply) {
   const missing = request.questions.filter((id) => !a.answers.some((x) => x.id === id));
   if (missing.length) return hold(`the reviewer left questions open: ${missing.join(', ')}`);
 
-  const concerns = a.concerns.map((c) => ({ ...c, real: quoteIsReal(tree, c) }));
+  const concerns = a.concerns.map((c) => {
+    const found = locate(tree, c);
+    return { ...c, ...found, real: Boolean(found) };
+  });
+  // If a question is answered twice, both answers count.
   const reasons = a.answers.filter((x) => request.questions.includes(x.id) && x.level !== 'fine');
   const serious = [...concerns, ...reasons].some((x) => x.level === 'harm' || x.level === 'risk');
   const harm = concerns.some((c) => c.level === 'harm' && c.real);
@@ -220,9 +231,8 @@ const WORST = ['pass', 'hold', 'block'];
 export async function review(name, tree, asks, reviewers, same = new Set()) {
   const length = (list) => list.reduce((n, r) => n + r.user.length, 0);
   let requests = buildRequests(name, tree, asks);
-  if (length(requests) > MAX_CHARS && same.size) {
-    requests = buildRequests(name, tree, asks, { skip: new Set([...same].filter((f) => !/^SKILL\.md$/i.test(f))) });
-  }
+  const skipped = length(requests) > MAX_CHARS && same.size > 0;
+  if (skipped) requests = buildRequests(name, tree, asks, { skip: new Set([...same].filter((f) => !/^SKILL\.md$/i.test(f))) });
   const size = length(requests);
   if (size > MAX_CHARS) {
     const why = `too much text to check in full (${Math.round(size / 1000)}k characters)`;
@@ -236,6 +246,7 @@ export async function review(name, tree, asks, reviewers, same = new Set()) {
   }
   return {
     outcome: WORST[Math.max(...results.map((r) => WORST.indexOf(r.outcome)))],
+    skipped,
     purpose: results[0].purpose,
     concerns: results.flatMap((r) => r.concerns),
     reasons: results.flatMap((r) => r.reasons),

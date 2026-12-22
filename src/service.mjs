@@ -16,16 +16,19 @@ function searchPath() {
   return [...new Set([path.dirname(process.execPath), ...needed.filter(Boolean), '/usr/local/bin', '/usr/bin', '/bin'])].join(':');
 }
 
+// What the reviewers need to find their login and the way out.
+const PASSED_ON = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS'];
+
 export function unitText(script) {
-  const home = process.env.SEKISHO_HOME ? `Environment=${quote(`SEKISHO_HOME=${expand(process.env.SEKISHO_HOME)}`)}\n` : '';
+  const set = Object.entries({ PATH: searchPath(), ...(process.env.SEKISHO_HOME ? { SEKISHO_HOME: expand(process.env.SEKISHO_HOME) } : {}), ...Object.fromEntries(PASSED_ON.filter((n) => process.env[n]).map((n) => [n, process.env[n]])) });
   return `[Unit]
 Description=sekisho: checks agent skills before they can be used
 StartLimitIntervalSec=0
 
 [Service]
 ExecStart=${quote(process.execPath)} ${quote(script)} watch
-Environment=${quote(`PATH=${searchPath()}`)}
-${home}Restart=always
+${set.map(([name, value]) => `Environment=${quote(`${name}=${value}`)}`).join('\n')}
+Restart=always
 RestartSec=5
 UMask=0077
 Nice=5
@@ -48,7 +51,8 @@ export function supported() {
 export function start(script) {
   const file = FILE();
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, unitText(script));
+  fs.rmSync(file, { force: true });
+  fs.writeFileSync(file, unitText(script), { mode: 0o600 }); // The address of a proxy can contain a password.
   systemctl('daemon-reload');
   systemctl('enable', NAME);
   systemctl('restart', NAME);

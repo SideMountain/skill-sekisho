@@ -1,16 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { holdsSkill, readTree } from '../src/tree.mjs';
-import { skillMd, write } from './helpers.mjs';
-
-function folder(t, files) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sekisho-tree-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  return write(root, files);
-}
+import { folder, skillMd, write } from './helpers.mjs';
 
 test('the digest covers names, contents and whether a file can be run', (t) => {
   const base = { 'SKILL.md': skillMd('x'), 'a.sh': 'echo\n' };
@@ -49,6 +42,7 @@ test('finds skills the way agents do', (t) => {
   assert.ok(holdsSkill(folder(t, { 'a/b/SKILL.md': 'x' })));
   assert.ok(holdsSkill(folder(t, { 'skill.md': 'x' })));
   assert.ok(holdsSkill(folder(t, { 'node_modules/y/SKILL.md': 'x' })));
+  assert.ok(holdsSkill(folder(t, { '.claude-plugin/plugin.json': '{}' })), 'Claude Code loads this as a plugin');
   assert.ok(!holdsSkill(folder(t, { 'README.md': 'x', 'node_modules/y/index.js': 'x' })));
   const linked = folder(t, { 'README.md': 'x' });
   fs.symlinkSync(folder(t, { 'SKILL.md': 'x' }), path.join(linked, 'inner'));

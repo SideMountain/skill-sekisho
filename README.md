@@ -60,7 +60,9 @@ To check a skill before it gets near the folder, install it with `sekisho add ow
 
 The model cannot overrule a fixed rule. If its answer is missing, incomplete or contradicts itself, or if a file cannot be read, the skill is held.
 
-When an approved skill is updated in place, you can go on using it while it is checked again, unless a fixed rule objects. Skills are only ever moved, never deleted.
+When an approved skill is updated in place, it is compared with the version you had. You can go on using it meanwhile, unless a fixed rule objects to something new.
+
+Skills are moved, never deleted. Only compiled Python files that came with one are thrown away, because nobody can read them and Python makes its own.
 
 ## When something is held
 
@@ -91,14 +93,20 @@ In `~/.sekisho/config.json`. Changes take effect within a minute.
 ```
 
 - `folders`: the skill folders to guard. Add those of other agents here.
-- `mine`: where you write your own skills. They are checked once, when they first appear. After that you can edit them freely.
+- `mine`: where you write your own skills. They are checked once, when they first appear in one of the `folders`. After that you can edit them freely.
 - `ignore`: left alone, for example the skills that Codex brings along.
 - `reviewers`: asked in this order. The next one is only asked when one cannot answer. `{ "type": "command", "command": ["program", "argument"] }` runs a program of your own. It gets the request on standard input and prints the answer as JSON.
 - `install`: where `sekisho add` puts a skill, and which folders get a link to it.
 
+`~/.sekisho` has to be on the same file system as the skill folders. If it is not, choose another place with the environment variable `SEKISHO_HOME`.
+
 ## Claude Code: check again at the moment of use
 
-`sekisho hook --settings` prints two hooks to merge into `~/.claude/settings.json`. Claude Code then refuses every skill that is not approved. That covers the first seconds before a new skill is moved out, the time when the watcher is not running, and skills that come with a project. If the hook itself fails, the skill is refused as well.
+`sekisho hook --settings` prints two hooks to merge into `~/.claude/settings.json`. Claude Code (2.1.295 or later) then refuses every skill that is not approved. That covers the first seconds before a new skill is moved out, the time when the watcher is not running, and the skills and commands that come with a project. If the hook itself fails, the skill is refused as well.
+
+What comes with a project stays refused until you have it checked with `sekisho check --record PATH`. Projects under `mine` are exempt.
+
+Claude Code tells the hook only a name. If several skills could be meant, all of them have to be approved, and a name that sekisho cannot find is refused. Let through unchecked are the skills of Claude Code itself, of your installed plugins and of your claude.ai account, and your own commands in `~/.claude/commands`.
 
 ## How good is it
 
@@ -113,17 +121,18 @@ I drew 200 cases at random from the 556 that [SkillTrustBench](https://huggingfa
 - Most of these attacks were written into real skills by the makers of the benchmark, and some carry comments that give them away. Expect less from real ones. With 80 cases, 79 stopped means somewhere between 93 and 100 percent.
 - Both models missed the same malicious skill. It approves its own use of the shell and of file edits and says to leave that setting alone.
 - The price is the list price of the API. With a subscription it counts towards your usage limit.
-- One rule has been widened since. Applied to the same 200 cases, it changes nothing in the table.
+- The rules have changed a little since. Applied to the same 200 cases, they stop exactly the same ones. Three of the requests to the models came out different, so I ran those again, with the same results.
 
 `eval/` has the scripts and the result of every case. If you want to examine one skill as closely as possible, use a dedicated scanner such as [AI-Infra-Guard](https://github.com/Tencent/AI-Infra-Guard), [Cisco's skill-scanner](https://github.com/cisco-ai-defense/skill-scanner) or [SkillSpector](https://github.com/NVIDIA/SkillSpector). They know more kinds of attack. sekisho makes sure that nothing gets in unchecked.
 
 ## What it does not do
 
 - It is not a sandbox. A skill that has passed can do anything you can.
-- It checks what is in the folder. What a skill downloads or installs later is not checked.
+- It gives no proof. A model can be wrong, and a text can be written to mislead it.
+- It checks what is in the folder, including packages that came with the skill. What a skill downloads or installs later is not checked.
 - Without the hook, a new skill can be used until it is moved out, and a changed one until its check is done. That check starts 20 seconds after the last change.
-- It does not look at plugins, MCP servers, slash commands, subagents or skills synced from claude.ai.
-- More than 1.2 million characters of text, or files such as PDFs, archives and programs, always end with a person.
+- It does not look at plugins, MCP servers, subagents, your own slash commands or skills synced from claude.ai. A subagent that preloads a skill does not go through the hook.
+- More than 1.2 million characters of text, or files such as PDFs, archives and programs, always end with a person. When a skill of that length is updated, the model gets SKILL.md and the files that have changed.
 - It does not read git history. A skill that comes with some and mentions `.git` is held.
 - A program that already runs under your account can change sekisho's records too. It stops skills on their way in, nothing else.
 

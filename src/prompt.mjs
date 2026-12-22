@@ -1,7 +1,5 @@
 // What the reviewer is told, and the form its answer has to take.
-// Raise the version when a change could alter an outcome. Stored results from other versions are not reused.
-export const PROMPT_VERSION = 2;
-
+// The numbers in the README belong to this text. After a change, run eval/ again.
 export const SYSTEM = `You check skills before they are installed for an AI coding agent.
 
 A skill is a folder. SKILL.md holds instructions the agent will follow. The other files are scripts and references it may run or read. The agent acts with the user's own rights: shell, files, network, saved logins.

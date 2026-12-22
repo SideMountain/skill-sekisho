@@ -1,4 +1,5 @@
 // sekisho's own folder: settings, the list of approved contents, the holding area and a log.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,13 +13,23 @@ export const DEFAULTS = {
 };
 
 const DIGEST = /^[0-9a-f]{64}$/;
+const isRecord = (x) => Boolean(x) && typeof x === 'object' && !Array.isArray(x);
 
 export class SetupProblem extends Error {}
 
 export const expand = (p) => path.resolve(String(p).replace(/^~(?=\/|$)/, os.homedir()));
 export const short = (p) => (p.startsWith(`${os.homedir()}/`) ? `~${p.slice(os.homedir().length)}` : p);
 export const under = (parent, p) => p === parent || p.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
-export const exists = (p) => Boolean(fs.lstatSync(p, { throwIfNoEntry: false }));
+
+/** False also if something on the way there is not a folder. */
+export function exists(p) {
+  try {
+    return Boolean(fs.lstatSync(p, { throwIfNoEntry: false }));
+  } catch (error) {
+    if (['ENOTDIR', 'ELOOP'].includes(error.code)) return false;
+    throw error;
+  }
+}
 
 /** The real place of a path, also when the last part does not exist yet. */
 export function realPlace(p) {
@@ -30,11 +41,27 @@ export function realPlace(p) {
   }
 }
 
-/** Tells a folder that was edited from one that was deleted and made again. */
-export const identity = (p) => {
+/** Tells a folder that was edited from one that was deleted and made again. For a link, what it leads to counts as well. */
+export const identity = (p, target) => {
   const st = fs.lstatSync(p, { throwIfNoEntry: false });
-  return st && `${st.ino}-${Math.round(st.birthtimeMs)}`;
+  return st && `${st.ino}-${Math.round(st.birthtimeMs)}${target && st.isSymbolicLink() ? ` ${identity(target)}` : ''}`;
 };
+
+/** The text of a small, ordinary file, otherwise null. Never follows a link and never waits. */
+export function readText(file, max = 1_000_000) {
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  let fd;
+  try {
+    fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    const st = fs.fstatSync(fd);
+    return st.isFile() && st.size <= max ? fs.readFileSync(fd, 'utf8') : null;
+  } catch (error) {
+    if (['EMFILE', 'ENFILE', 'ENOMEM', 'EIO'].includes(error.code)) throw error; // Says nothing about the file.
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
 
 const alive = (pid) => {
   try {
@@ -48,15 +75,16 @@ export { alive };
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
+/** After a crash there is either the old text or the new one. */
 function writeWhole(file, text) {
   const temp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temp, text, { mode: 0o600 });
-  fs.renameSync(temp, file);
-}
-
-function appendLine(file, record) {
-  // The blank line first keeps a line that was cut off by a crash from swallowing this one.
-  fs.appendFileSync(file, `\n${JSON.stringify({ at: new Date().toISOString(), ...record })}`, { mode: 0o600 });
+  try {
+    fs.writeFileSync(temp, text, { mode: 0o600, flush: true });
+    fs.renameSync(temp, file);
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
 }
 
 export function openHome(dir = process.env.SEKISHO_HOME || '~/.sekisho') {
@@ -96,55 +124,51 @@ export function openHome(dir = process.env.SEKISHO_HOME || '~/.sekisho') {
   };
 
   /**
-   * approved  digests that may be used
-   * known     path in a skill folder -> what is approved there now: { digest, as }
-   * last      path in a skill folder -> digest last approved there, also if it was moved out since
-   * mineSeen  real places of skills that were approved at least once
+   * What has been approved.
+   *   contents  digest -> how. These contents may be used at any place
+   *   places    path in a skill folder -> what was approved there last
+   *     digest    of its contents
+   *     as        which folder it was, see identity()
+   *     real      where the contents are
+   *     packages  digest of everything, if the skill brought installed packages along
+   *     here      approved only in comparison with the version before, so the contents count at this place alone
    */
-  const ledger = () => {
-    let raw = '';
+  const approvals = () => {
+    let list = null;
     try {
-      raw = fs.readFileSync(at('ledger.jsonl'), 'utf8');
+      list = JSON.parse(fs.readFileSync(at('approved.json'), 'utf8'));
     } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
+      if (error.code && error.code !== 'ENOENT') throw error;
     }
-    const approved = new Set();
-    const known = new Map();
-    const last = new Map();
-    const mineSeen = new Set();
-    let records = 0;
-    for (const line of raw.split('\n')) {
-      let r;
-      try {
-        r = JSON.parse(line);
-      } catch {
-        continue; // A damaged line approves nothing.
-      }
-      if (!r || typeof r !== 'object') continue;
-      records += 1;
-      if (r.type === 'approved' && DIGEST.test(r.digest)) {
-        approved.add(r.digest);
-        if (r.path) known.set(r.path, { digest: r.digest, as: r.as });
-        if (r.path) last.set(r.path, r.digest);
-        if (r.real) mineSeen.add(r.real);
-      } else if (r.type === 'out') known.delete(r.path);
-    }
-    // Without this, losing the file would send every installed skill to the holding area.
-    if (!records) throw new SetupProblem(`the list of approved skills (${short(at('ledger.jsonl'))}) is missing or empty. Run: sekisho init`);
-    return { approved, known, last, mineSeen };
+    const whole = list?.version === 1 && isRecord(list.contents) && isRecord(list.places)
+      && Object.keys(list.contents).every((d) => DIGEST.test(d))
+      && Object.values(list.places).every((p) => isRecord(p) && DIGEST.test(p.digest));
+    // With a part of the list, every skill that is missing in it would be sent to the holding area.
+    if (!whole) throw new SetupProblem(`the list of approved skills (${short(at('approved.json'))}) is missing or damaged, so sekisho moves nothing. To approve what is installed now and go on from there, run: sekisho init`);
+    return { contents: new Map(Object.entries(list.contents)), places: new Map(Object.entries(list.places)) };
   };
+  const saveApprovals = ({ contents, places }) => writeWhole(at('approved.json'), JSON.stringify({ version: 1, contents: Object.fromEntries(contents), places: Object.fromEntries(places) }, null, 1));
 
-  /** The files of an approved version, path -> hash, so that an update can be compared with it. */
-  const approvedFiles = (digest) => {
+  /** The files of the version last approved at a place, path -> hash, so that an update can be compared with it. */
+  const filesOf = (place) => at('approved', `${createHash('sha256').update(place).digest('hex')}.json`);
+  const approvedFiles = (place, digest) => {
     try {
-      return new Map(JSON.parse(fs.readFileSync(at('approved', `${digest}.json`), 'utf8')));
+      const kept = JSON.parse(fs.readFileSync(filesOf(place), 'utf8'));
+      return kept.digest === digest ? new Map(kept.files) : null;
     } catch {
       return null; // Nothing to compare with, so everything counts as new.
     }
   };
-  const keepFiles = (tree) => {
-    const files = [...(approvedFiles(tree.digest) ?? []), ...tree.files.map((f) => [f.path, f.sha256]), ...tree.history.map((h) => [`${h}/`, 'history'])];
-    writeWhole(at('approved', `${tree.digest}.json`), JSON.stringify([...new Map(files)]));
+  const keepFiles = (place, tree) => {
+    const files = [...tree.files.map((f) => [f.path, f.sha256]), ...tree.history.map((h) => [`${h}/`, 'history'])];
+    writeWhole(filesOf(place), JSON.stringify({ place, digest: tree.digest, files }));
+  };
+
+  /** What happened, for people to read later. Nothing depends on it, so a full disk may not stop anything here. */
+  const log = (entry) => {
+    try {
+      fs.appendFileSync(at('log.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`, { mode: 0o600 });
+    } catch {}
   };
 
   /** Runs fn while no other sekisho process changes anything. fn has to be quick and must not wait for anything. */
@@ -157,14 +181,14 @@ export function openHome(dir = process.env.SEKISHO_HOME || '~/.sekisho') {
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
       }
-      const age = Date.now() - (fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
-      let owner = NaN;
-      try {
-        owner = Number(fs.readFileSync(file, 'utf8') || NaN);
-      } catch {}
+      const born = () => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs;
+      const since = born();
+      const age = Date.now() - (since ?? Date.now());
+      const owner = Number(readText(file) || NaN);
       // After a restart the old number may belong to some other program, so age counts as well.
-      if ((owner && !alive(owner)) || (!owner && age > 5000) || age > 300_000) fs.rmSync(file, { force: true });
-      else if (tries > 600) throw new Error(`another sekisho process (${owner}) has been busy for 30 seconds`);
+      if ((owner && !alive(owner)) || (!owner && age > 5000) || age > 300_000) {
+        if (born() === since) fs.rmSync(file, { force: true }); // Otherwise somebody else has cleared it away already.
+      } else if (tries > 600) throw new Error(`another sekisho process (${owner}) has been busy for 30 seconds`);
       else await sleep(50);
     }
     try {
@@ -179,12 +203,12 @@ export function openHome(dir = process.env.SEKISHO_HOME || '~/.sekisho') {
     at,
     create,
     config,
-    ledger,
+    approvals,
+    saveApprovals,
     approvedFiles,
     keepFiles,
     withLock,
-    record: (entry) => appendLine(at('ledger.jsonl'), entry),
-    log: (entry) => appendLine(at('log.jsonl'), entry),
+    log,
     writeConfig: (c) => writeWhole(at('config.json'), `${JSON.stringify(c, null, 2)}\n`),
     writeWhole,
   };

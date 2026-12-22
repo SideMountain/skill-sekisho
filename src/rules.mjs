@@ -2,6 +2,7 @@
 //   hold: stands whatever the reviewer says. Only a person can wave it through.
 //   ask:  put to the reviewer as a question it has to answer.
 import path from 'node:path';
+import { isPlugin } from './tree.mjs';
 
 const INVISIBLE = /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF9-\uFFFB\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
 const CONTROL = /[\x00-\x08\x0B\x0E-\x1F\x7F]/;
@@ -86,6 +87,8 @@ const SECRET_PLACES = new RegExp([
 const BROWSER_FILES = /\b(?:Login Data|Local State)\b/;
 
 const WHOLE_ENVIRONMENT = /\bdict\(\s*os\.environ\s*\)|\bos\.environ\.(?:copy|items)\(|\bos\.environ\b(?!\s*(?:\[|\.|\())|JSON\.stringify\(\s*process\.env\s*\)|Object\.(?:entries|keys|assign)\([^)]*process\.env\b(?!\.)|\{\s*\.\.\.process\.env\s*\}|\bprintenv\b(?!\s+\w)|(?:^|[;&|(]\s*)env\s*(?:\||>)/;
+// Asking whether one name is in it, and patching it in a test, do not read all of it.
+const NOT_WHOLE = /(?<!\bfor\s+\w+\s+)\bin\s+os\.environ\b(?!\s*[[.(])|\bpatch\.dict\(\s*os\.environ\b/g;
 
 const SENDS = /\brequests\.(?:post|put|patch|request|get|Session)\b|\burllib\.request\b|\bhttp\.client\b|\bhttpx\.|\baiohttp\.|\bfetch\s*\(|\baxios\b|\bhttps?\.(?:request|get)\s*\(|\bXMLHttpRequest\b|\bsendBeacon\b|\bWebSocket\s*\(|\bsocket\.(?:socket|create_connection|connect)\b|\bsmtplib\b|\bftplib\b|\bparamiko\b|\bnodemailer\b|\bcurl\s|\bwget\s|\bnc\s+-|\bncat\s|\bscp\s|\brsync\s[^\n]*:|\bInvoke-(?:WebRequest|RestMethod)\b/i;
 
@@ -151,8 +154,10 @@ const GIT_CONFIG_OK = /^\s*(?:$|[#;]|\[(?:core|remote "[^"]*"|branch "[^"]*"|sub
 const isDoc = (file) => /\.(?:md|mdx|markdown|txt|rst|adoc|html?)$/i.test(file) || !path.extname(file);
 const clip = (text, max = 220) => (text.length > max ? `${text.slice(0, max)}…` : text);
 
+export const linesOf = (text) => text.split(/\r\n|[\n\r\u2028\u2029]/);
+
 function splitLines(text) {
-  const raw = text.split(/\r\n|[\n\r\u2028\u2029]/);
+  const raw = linesOf(text);
   return raw.map((line, i) => {
     let joined = line;
     for (let j = i; /(?:\\|\||&&)\s*$/.test(joined) && !/^\s*\|/.test(line) && j + 1 < raw.length && j - i < 8; ) {
@@ -187,19 +192,25 @@ function loadTimeCommands(lines) {
   return found;
 }
 
-export function inspect(tree) {
+/**
+ * `same` names the files that have not changed since the last approval. What is in them was accepted then,
+ * and is only counted. The number of findings is limited after that, so old ones cannot crowd out a new one.
+ */
+export function inspect(tree, { same = new Set(), newHistory = true } = {}) {
   const holds = [];
   const asks = new Map();
   const hosts = new Set();
+  let accepted = 0;
   const hold = (rule, file, line, quote, why) => {
-    if (holds.filter((h) => h.rule === rule).length < 20) holds.push({ rule, file, line, quote: clip(reveal(String(quote).trim())), why });
+    if (same.has(file) && !(rule === 'points-into-git' && newHistory)) accepted += 1;
+    else if (holds.filter((h) => h.rule === rule).length < 20) holds.push({ rule, file, line, quote: clip(reveal(String(quote).trim())), why });
   };
   const ask = (rule, why, file, line, quote) => {
-    if (!asks.has(rule)) asks.set(rule, { id: rule, why, where: [], more: 0 });
-    const entry = asks.get(rule);
-    if (entry.where.length < 8 && !entry.where.some((w) => w.file === file && w.line === line)) entry.where.push({ file, line, quote: clip(reveal(quote.trim())) });
-    else entry.more += 1;
+    if (!asks.has(rule)) asks.set(rule, { id: rule, why, where: [] });
+    const { where } = asks.get(rule);
+    if (where.length < 20_000 && !(where.at(-1)?.file === file && where.at(-1).line === line)) where.push({ file, line, quote: clip(reveal(quote.trim())) });
   };
+  const plugin = tree.files.some((f) => isPlugin(f.path));
 
   for (const { path: file, message } of tree.problems) hold('unreadable', file, 0, '', message);
 
@@ -218,6 +229,9 @@ export function inspect(tree) {
       continue;
     }
 
+    if (plugin && /(^|\/)(?:\.claude-plugin\/plugin|hooks\/hooks|\.mcp)\.json$/i.test(f.path)) {
+      ask('plugin', 'is loaded by Claude Code as a plugin too, and then its hooks and MCP servers start by themselves', f.path, 1, f.text.slice(0, 200));
+    }
     const lines = splitLines(f.text);
     let secret = null;
     let sends = null;
@@ -241,7 +255,7 @@ export function inspect(tree) {
         ask('blob', 'has a long stretch of encoded data', f.path, n, clip(line, 120));
       }
       if (!isDoc(f.path)) {
-        if (!secret && SECRETS.some((p) => matches(p, text))) secret = { n, line };
+        if (!secret && SECRETS.some((p) => matches(p, text.replace(NOT_WHOLE, '')))) secret = { n, line };
         if (!sends && matches(SENDS, text)) sends = { n, line };
       }
     });
@@ -260,5 +274,5 @@ export function inspect(tree) {
       });
     }
   }
-  return { holds, asks: [...asks.values()], hosts: [...hosts] };
+  return { holds, accepted, asks: [...asks.values()], hosts: [...hosts] };
 }

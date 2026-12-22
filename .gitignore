@@ -1,0 +1,4 @@
+node_modules/
+*.log
+/eval/data/
+/eval/out/

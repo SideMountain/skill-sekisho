@@ -1,0 +1,13 @@
+{
+  "name": "skill-sekisho",
+  "version": "0.1.0",
+  "description": "A checkpoint for agent skills. New or changed skills are moved out of the skill folder, checked, and put back only if they pass.",
+  "type": "module",
+  "bin": { "sekisho": "bin/sekisho.mjs" },
+  "files": ["bin", "src", "README.md", "README.ja.md", "LICENSE"],
+  "engines": { "node": ">=22" },
+  "scripts": { "test": "node --test" },
+  "repository": { "type": "git", "url": "git+https://github.com/SideMountain/skill-sekisho.git" },
+  "keywords": ["agent-skills", "claude-code", "codex", "security", "supply-chain", "quarantine"],
+  "license": "MIT"
+}

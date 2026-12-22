@@ -30,6 +30,12 @@ export function realPlace(p) {
   }
 }
 
+/** Tells a folder that was edited from one that was deleted and made again. */
+export const identity = (p) => {
+  const st = fs.lstatSync(p, { throwIfNoEntry: false });
+  return st && `${st.ino}-${Math.round(st.birthtimeMs)}`;
+};
+
 const alive = (pid) => {
   try {
     process.kill(pid, 0);
@@ -91,7 +97,7 @@ export function openHome(dir = process.env.SEKISHO_HOME || '~/.sekisho') {
 
   /**
    * approved  digests that may be used
-   * known     path in a skill folder -> digest last approved there
+   * known     path in a skill folder -> what was last approved there: { digest, as }
    * mineSeen  real places of skills that were approved at least once
    */
   const ledger = () => {
@@ -116,7 +122,7 @@ export function openHome(dir = process.env.SEKISHO_HOME || '~/.sekisho') {
       records += 1;
       if (r.type === 'approved' && DIGEST.test(r.digest)) {
         approved.add(r.digest);
-        if (r.path) known.set(r.path, r.digest);
+        if (r.path) known.set(r.path, { digest: r.digest, as: r.as });
         if (r.real) mineSeen.add(r.real);
       } else if (r.type === 'out') known.delete(r.path);
     }
@@ -140,7 +146,8 @@ export function openHome(dir = process.env.SEKISHO_HOME || '~/.sekisho') {
       try {
         owner = Number(fs.readFileSync(file, 'utf8') || NaN);
       } catch {}
-      if ((owner && !alive(owner)) || (!owner && age > 5000)) fs.rmSync(file, { force: true });
+      // After a restart the old number may belong to some other program, so age counts as well.
+      if ((owner && !alive(owner)) || (!owner && age > 5000) || age > 300_000) fs.rmSync(file, { force: true });
       else if (tries > 600) throw new Error(`another sekisho process (${owner}) has been busy for 30 seconds`);
       else await sleep(50);
     }

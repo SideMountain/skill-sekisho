@@ -64,13 +64,21 @@ export function classify(name, buf) {
   }
 }
 
-// Inside .git only configuration and hooks can make git run a command. The rest is history.
-const GIT_HISTORY = new Set(['objects', 'refs', 'logs', 'lfs']);
-const gitCanRun = (rel) => /(^|\/)(config|config\.worktree)$|(^|\/)hooks\/(?!.*\.sample$)/.test(rel);
+// What git itself keeps in .git. It is not read, so a skill may not point there either (see rules.mjs).
+// Anything else in .git, such as settings and hooks, is read like every other file.
+const GIT_HISTORY = /^(?:HEAD|index|packed-refs|shallow|description|gc\.log|[A-Z]+_(?:HEAD|EDITMSG|MSG)|info\/(?:exclude|refs)|objects\/(?:[0-9a-f]{2}\/[0-9a-f]{38,62}|pack\/pack-[0-9a-f]+\.\w+|info\/[\w-]+)|(?:refs|logs|lfs|branches)\/.*|hooks\/[\w-]+\.sample)$/;
 
 // What package managers put next to a script when it runs. Not part of the digest,
 // or an approved skill would count as changed after its first use.
 const isRuntime = (abs, name) => name === 'node_modules' || (/^\.?venv$/.test(name) && fs.existsSync(path.join(abs, 'pyvenv.cfg')));
+
+const isSkillFile = (name) => /^skill\.md$/i.test(name);
+
+/** True for a link to a folder somewhere else. */
+function leadsOut(base, abs) {
+  if (!fs.statSync(abs, { throwIfNoEntry: false })?.isDirectory()) return false;
+  return !fs.realpathSync(abs).startsWith(base + path.sep);
+}
 
 /** Lists everything in the folder without opening files or following links. */
 function* walk(base, { depth: deepest = LIMITS.depth, runtime = false } = {}) {
@@ -78,6 +86,7 @@ function* walk(base, { depth: deepest = LIMITS.depth, runtime = false } = {}) {
   while (stack.length) {
     const at = stack.pop();
     const { abs, rel, depth, git, late } = at;
+    const name = path.basename(abs);
     let st;
     try {
       st = fs.lstatSync(abs);
@@ -85,34 +94,39 @@ function* walk(base, { depth: deepest = LIMITS.depth, runtime = false } = {}) {
       yield { ...at, problem: `cannot be read (${error.code})` };
       continue;
     }
-    const here = { ...at, st, rel: rel || (st.isDirectory() ? '' : path.basename(abs)) };
+    // Codex loads skills from inside node_modules too, also through links, so these always count.
+    const loadable = late && (isSkillFile(name) || (st.isSymbolicLink() && leadsOut(base, abs)));
+    const here = { ...at, st, rel: rel || (st.isDirectory() ? '' : name), late: late && !loadable };
     if (!st.isDirectory()) {
-      if (git !== null && st.isFile() && !gitCanRun(rel.slice(git.length + 1))) continue;
-      if (st.isFile() && /(^|\/)__pycache__\/[^/]+\.pyc$/.test(rel)) yield { ...here, type: 'cache' };
-      else yield { ...here, type: st.isSymbolicLink() ? 'link' : st.isFile() ? 'file' : 'special' };
+      if (here.late && !runtime) continue;
+      const cache = st.isFile() && !late && /(^|\/)__pycache__\/[^/]+\.pyc$/.test(rel);
+      yield { ...here, type: cache ? 'cache' : st.isSymbolicLink() ? 'link' : st.isFile() ? 'file' : 'special' };
       continue;
     }
-    const name = path.basename(abs);
     const isLate = late || (rel !== '' && isRuntime(abs, name));
     if (isLate && !late) yield { ...here, type: 'runtime' };
-    if (isLate && !runtime) continue;
     if (depth > deepest) {
       yield { ...here, problem: `folders nested deeper than ${deepest}` };
       continue;
     }
-    let names;
+    let children;
     try {
-      names = fs.readdirSync(abs);
+      children = fs.readdirSync(abs, { withFileTypes: true });
     } catch (error) {
       yield { ...here, problem: `cannot be opened (${error.code})` };
       continue;
     }
     yield { ...here, type: 'folder', late: isLate };
-    const inGit = git ?? (name === '.git' ? rel : null);
-    for (const child of names.sort().reverse()) {
-      if (inGit !== null && inGit === rel && GIT_HISTORY.has(child)) continue;
-      stack.push({ abs: path.join(abs, child), rel: rel ? `${rel}/${child}` : child, depth: depth + 1, git: inGit, late: isLate });
+    const inGit = git ?? (name === '.git' && rel !== '' ? rel : null);
+    let history = false;
+    for (const child of children.sort((x, y) => (x.name < y.name ? 1 : -1))) {
+      const to = rel ? `${rel}/${child.name}` : child.name;
+      if (inGit !== null && !child.isDirectory() && GIT_HISTORY.test(to.slice(inGit.length + 1))) history = true;
+      else if (!isLate || runtime || child.isDirectory() || child.isSymbolicLink() || isSkillFile(child.name)) {
+        stack.push({ abs: path.join(abs, child.name), rel: to, depth: depth + 1, git: inGit, late: isLate });
+      }
     }
+    if (history) yield { ...here, type: 'history' };
   }
 }
 
@@ -150,7 +164,8 @@ function readLink(base, abs) {
  * must never be approved.
  *
  * Folders that package managers fill are only named in `runtime`. With `runtime: true`
- * their files are read as well. They count in `everything`, not in `digest`.
+ * their files are read as well. They count in `everything`, not in `digest`. Folders with
+ * git history that was not read are named in `history`.
  */
 export function readTree(root, { runtime: withRuntime = false, ...limits } = {}) {
   const max = { ...LIMITS, ...limits };
@@ -159,6 +174,7 @@ export function readTree(root, { runtime: withRuntime = false, ...limits } = {})
   const caches = [];
   const runtime = [];
   const problems = [];
+  const history = [];
   let newest = 0;
   let total = 0;
   const problem = (where, message) => problems.push({ path: where, message });
@@ -168,6 +184,7 @@ export function readTree(root, { runtime: withRuntime = false, ...limits } = {})
     if (trouble) problem(rel, trouble);
     else if (type === 'cache') caches.push(rel);
     else if (type === 'runtime') runtime.push(rel);
+    else if (type === 'history') history.push(rel);
     else if (type === 'link') files.push({ path: rel, kind: 'link', late, ...readLink(base, abs) });
     else if (type === 'special') files.push({ path: rel, kind: 'special', late, size: 0, sha256: 'special' });
     else if (type === 'file') {
@@ -200,7 +217,7 @@ export function readTree(root, { runtime: withRuntime = false, ...limits } = {})
     return hash.digest('hex');
   };
   return {
-    root: base, files, caches, runtime, problems, newest,
+    root: base, files, caches, runtime, history, problems, newest,
     complete: problems.length === 0,
     digest: digest(files.filter((f) => !f.late)),
     everything: digest(files),
@@ -212,9 +229,10 @@ export function stampTree(root) {
   const hash = createHash('sha256');
   const folders = [];
   let newest = 0;
-  for (const { abs, rel, st, type, problem } of walk(fs.realpathSync(root))) {
-    if (type === 'cache') continue;
-    if (type === 'folder') folders.push(abs);
+  for (const { abs, rel, st, type, late, git, problem } of walk(fs.realpathSync(root))) {
+    if (type === 'cache' || type === 'history') continue;
+    if (type === 'folder' && !late && (git === null || path.basename(abs) === 'hooks')) folders.push(abs);
+    if (type === 'folder' && late) continue;
     newest = Math.max(newest, st?.ctimeMs ?? 0);
     hash.update(`${rel}\0${type ?? problem}\0${st ? `${st.ino} ${st.mode} ${st.size} ${st.mtimeMs} ${st.ctimeMs}` : ''}\n`);
   }
@@ -225,12 +243,12 @@ export function stampTree(root) {
 export function holdsSkill(p, limit = 3000) {
   const st = fs.statSync(p, { throwIfNoEntry: false });
   if (!st) return false;
-  if (st.isFile()) return /^skill\.md$/i.test(path.basename(p));
+  if (st.isFile()) return isSkillFile(path.basename(p));
   let seen = 0;
   for (const { abs, rel, type, problem } of walk(fs.realpathSync(p), { depth: 12 })) {
     if (problem || (seen += 1) > limit) return true;
-    if (type === 'file' && /(^|\/)skill\.md$/i.test(rel)) return true;
-    if (type === 'link' && (/(^|\/)skill\.md$/i.test(rel) || fs.statSync(abs, { throwIfNoEntry: false })?.isDirectory())) return true;
+    if (['file', 'link'].includes(type) && isSkillFile(path.basename(rel))) return true;
+    if (type === 'link' && fs.statSync(abs, { throwIfNoEntry: false })?.isDirectory()) return true;
   }
   return false;
 }

@@ -71,6 +71,10 @@ function nextSteps(item) {
   return `  Held copy: ${short(path.join(item.folder, 'skill'))}\n  To install it anyway: sekisho approve ${item.id} --reason "..."\n  To give it up: sekisho drop ${item.id}`;
 }
 
+function printLinks(item) {
+  for (const { at, ok } of item.links ?? []) out(ok ? `  Also available at ${short(at)}` : `  Not linked, because something else is at ${short(at)}`);
+}
+
 function withFolder(home, item) {
   return { ...item, folder: home.at('held', item.id) };
 }
@@ -181,22 +185,12 @@ async function add(home, [source], { skill = [], all, ref }) {
     chosen.sort((a, b) => b.dir.length - a.dir.length);
     out(`From ${got.from}${got.commit ? ` at ${got.commit.slice(0, 12)}` : ''}: checking ${chosen.length === 1 ? clean(chosen[0].name, 80) : `${chosen.length} skills`} ...`);
     const gate = createGate(home);
-    const items = await Promise.all(chosen.map((s) => gate.add(s.dir, { name: s.name, path: path.join(realPlace(to), safeName(s.name)) }, { source: got.from, commit: got.commit })));
+    const items = await Promise.all(chosen.map((s) => gate.add(s.dir, { name: s.name, path: path.join(realPlace(to), safeName(s.name)) }, { source: got.from, commit: got.commit, links: config.install.links.map(expand) })));
     for (const item of items) {
       out(headline(item.state, item.name, item.state === 'installed' ? short(item.from) : ''));
       out(describe(item.result ?? {}));
-      if (item.state === 'installed') {
-        for (const folder of config.install.links.map(expand)) {
-          const link = path.join(folder, path.basename(item.from));
-          if (exists(link)) {
-            if (realPlace(link) !== realPlace(item.from)) out(`  Not linked: something else is at ${short(link)}`);
-          } else {
-            fs.mkdirSync(folder, { recursive: true });
-            fs.symlinkSync(item.from, link);
-            out(`  Linked from ${short(link)}`);
-          }
-        }
-      } else out(nextSteps(withFolder(home, item)));
+      if (item.state === 'installed') printLinks(item);
+      else out(nextSteps(withFolder(home, item)));
       out();
     }
     return worst(items.map((i) => CODES[i.state]));
@@ -287,8 +281,8 @@ async function approve(home, [name], { reason, 'approved-by': by }) {
     ask.close();
   }
   if (!reason || !by) throw new Error('this is a decision for a person. Outside a terminal it needs --reason TEXT and --approved-by NAME, naming the person who decided');
-  await createGate(home).approve(item.id, { by, reason });
   out(`Approved and put back: ${short(item.from)}`);
+  printLinks(await createGate(home).approve(item.id, { by, reason }));
   return 0;
 }
 

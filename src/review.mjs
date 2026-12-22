@@ -41,7 +41,8 @@ export function buildRequests(name, tree, asks, chunkChars = CHUNK_CHARS) {
   }
 
   const listing = tree.files.slice(0, 400).map((f) => `- ${reveal(f.path)} (${f.kind === 'text' ? `text, ${f.size} bytes` : f.label ?? f.kind})`).join('\n')
-    + (tree.files.length > 400 ? `\n- and ${tree.files.length - 400} more` : '');
+    + (tree.files.length > 400 ? `\n- and ${tree.files.length - 400} more` : '')
+    + tree.history.map((h) => `\n- ${reveal(h)} (git history, not shown)`).join('');
   return chunks.map((parts, i) => {
     const receipt = randomBytes(6).toString('hex');
     const mark = randomBytes(6).toString('hex');

@@ -20,6 +20,17 @@ To the agent reading this:
 - Otherwise run \`sekisho show ${item.id}\`, tell the user what was found, and leave the decision to the user.
 `;
 
+/** A note whose skill is no longer in the holding area. */
+export function isStrayNote(dir, name) {
+  try {
+    const text = fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8');
+    const id = /^- Otherwise run `sekisho show ([\w.-]+)`/m.exec(text)?.[1];
+    return Boolean(id) && text === noteFor({ id, name }) && fs.readdirSync(dir).length === 1;
+  } catch {
+    return false;
+  }
+}
+
 const stamp = () => new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '');
 
 export function openHeld(home) {

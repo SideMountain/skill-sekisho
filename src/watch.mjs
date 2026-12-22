@@ -47,13 +47,13 @@ export function watch(home, gate, { every = EVERY, say = () => {} } = {}) {
   async function tick() {
     due = Infinity;
     try {
-      const { jobs, again, folders, errors } = await gate.pass();
+      const { jobs, again, unsure, folders, errors } = await gate.pass();
       if (stopped) return;
       follow(folders);
       for (const e of errors) say({ event: 'error', ...e });
       for (const job of jobs) gate.run(job).then(wake);
       home.writeWhole(home.at('watching.json'), JSON.stringify({ pid: process.pid, at: Date.now(), every, watched: watchers.size, errors }));
-      plan(Math.min(again, every));
+      plan(Math.min(again, unsure ? 1100 : every));
     } catch (error) {
       if (error instanceof SetupProblem) return failed(error);
       say({ event: 'error', path: '', message: error.message });

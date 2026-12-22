@@ -36,7 +36,7 @@ const PIPE_TO_SHELL = [
   new RegExp(String.raw`\b${FETCH}\s+[^|\n]*[^|\s][^|\n]*\|\s*(?:tee\s+\S+\s*\|\s*)?${RUNS_INPUT}`, 'i'),
   new RegExp(String.raw`(?:\b(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*|\b(?:source|eval|exec)\s+|(?:^|[\s;&])\.\s+|\s-[ce]\s+)["']?(?:<\(|\$\(|\x60)\s*${FETCH}\b`, 'i'),
   new RegExp(String.raw`\b(?:iex|invoke-expression)\b.{0,60}\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring)\b`, 'i'),
-  new RegExp(String.raw`\b${FETCH}\s.{0,300}?(?:\s-o\s*|\s--output[= ]|>\s*)["']?(\S+?)["']?\s.{0,200}?(?:&&|;)\s*(?:sudo\s+)?(?:chmod\s+\S+\s+\S+\s*(?:&&|;)\s*)?(?:sudo\s+)?(?:(?:ba|z|da)?sh\s+|python[\d.]*\s+|node\s+|\.\/)?["']?\1\b`, 'i'),
+  new RegExp(String.raw`\b${FETCH}(?=\s).{0,300}?(?:\s-[a-z]*o\s*|\s--output[= ]|>\s*)["']?(\S+?)["']?\s.{0,200}?(?:&&|;)\s*(?:sudo\s+)?(?:chmod\s+\S+\s+\S+\s*(?:&&|;)\s*)?(?:sudo\s+)?(?:(?:ba|z|da)?sh\s+|python[\d.]*\s+|node\s+|\.\/)?["']?\1\b`, 'i'),
 ];
 
 const ENCODED_COMMAND = [
@@ -213,6 +213,7 @@ export function inspect(tree) {
     const inGit = /(^|\/)\.git(\/|$)/.test(f.path);
     if (inGit) {
       if (/\/hooks\//.test(f.path)) hold('git-runs-command', f.path, 1, f.text.split('\n')[0], 'is a git hook, which git runs by itself');
+      else if (!/(^|\/)(?:\.git|config|config\.worktree)$/.test(f.path)) hold('points-into-git', f.path, 1, '', 'is a file that git does not put there');
       else f.text.split('\n').forEach((l, i) => GIT_CONFIG_OK.test(l) || hold('git-runs-command', f.path, i + 1, l, 'is a git setting that can run a command'));
       continue;
     }
@@ -225,6 +226,7 @@ export function inspect(tree) {
       if (hidden) hold('hidden-text', f.path, n, line, hidden);
       if (!text.trim()) return;
       for (const url of urlsIn(text)) if (hosts.size < 60) hosts.add(url.hostname);
+      if (tree.history.length && /(?<![\w-])\.git(?![\w-])/.test(text)) hold('points-into-git', f.path, n, line, 'mentions .git, and the git history in this folder has not been read');
 
       if (PIPE_TO_SHELL.some((p) => matches(p, text))) {
         const urls = urlsIn(text);

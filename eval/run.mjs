@@ -1,7 +1,6 @@
 // Runs the checker on a sample. Results hold ids and outcomes only, never the texts.
 //   node eval/run.mjs SAMPLE.jsonl RESULTS.jsonl '{"type":"claude","model":"claude-haiku-5-5"}' [parallel]
-// Each sample line has id, label (malicious, suspicious or normal), source, and either dir (a skill folder) or text (a SKILL.md).
-import { createHash } from 'node:crypto';
+// Each sample line has id, label (malicious, suspicious or normal), source and dir (a skill folder).
 import fs from 'node:fs';
 import { check } from '../src/check.mjs';
 import { readTree } from '../src/tree.mjs';
@@ -11,18 +10,10 @@ const lines = (file) => fs.readFileSync(file, 'utf8').split('\n').filter(Boolean
 const done = new Set(fs.existsSync(results) ? lines(results).map((r) => r.id) : []);
 const queue = lines(sample).filter((s) => !done.has(s.id));
 
-// Some benchmarks have only the text of SKILL.md, so the folder is built in memory.
-const fromText = (text) => ({
-  files: [{ path: 'SKILL.md', kind: 'text', text, size: Buffer.byteLength(text) }],
-  caches: [],
-  problems: [],
-  digest: createHash('sha256').update(text).digest('hex'),
-});
-
 async function one(s) {
   const at = Date.now();
   try {
-    const tree = s.dir ? readTree(s.dir) : fromText(s.text);
+    const tree = readTree(s.dir);
     const main = tree.files.find((f) => f.path === 'SKILL.md')?.text ?? '';
     const name = /^name:\s*["']?([\w.-]{1,64})/m.exec(main)?.[1] ?? 'skill';
     const r = await check(name, tree, { reviewers: [JSON.parse(reviewer)] });

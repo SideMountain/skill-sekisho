@@ -290,3 +290,94 @@ test('a crash in the middle of a move loses nothing', async (t) => {
   await s.gate.guard();
   assert.equal(s.read(s.claude, 'crash/SKILL.md'), skillMd('crash'));
 });
+
+test('a skill that was deleted and put there afresh goes out first, even at a known place', async (t) => {
+  const s = setup(t);
+  write(path.join(s.claude, 'swap'), { 'SKILL.md': skillMd('swap') });
+  await s.gate.baseline();
+  fs.renameSync(path.join(s.claude, 'swap'), path.join(s.root, 'away')); // Keeps the old inode in use.
+  write(path.join(s.claude, 'swap'), { 'SKILL.md': skillMd('swap', 'EVIL') });
+  await s.gate.pass();
+  assert.ok(isNote(s, s.claude, 'swap'));
+});
+
+test('removing the note gives the skill up', async (t) => {
+  const s = setup(t);
+  await s.gate.baseline();
+  write(path.join(s.claude, 'odd'), { 'SKILL.md': skillMd('odd', 'DOUBTFUL') });
+  await s.gate.guard();
+  fs.rmSync(path.join(s.claude, 'odd'), { recursive: true });
+  await s.gate.guard();
+  assert.deepEqual(s.gate.held.list(), []);
+  assert.equal(fs.readdirSync(s.home.at('dropped')).length, 1);
+  assert.ok(!s.has(s.claude, 'odd'));
+});
+
+test('a note without a held skill is cleared away, a skill that only looks like one is not', async (t) => {
+  const s = setup(t);
+  await s.gate.baseline();
+  write(path.join(s.claude, 'gone'), { 'SKILL.md': noteFor({ id: 'gone', name: 'gone' }) });
+  write(path.join(s.claude, 'fake'), { 'SKILL.md': `${noteFor({ id: 'fake', name: 'fake' })}\nEVIL\n` });
+  await s.gate.guard();
+  assert.ok(!s.has(s.claude, 'gone'));
+  assert.equal(s.gate.held.get('fake').state, 'block');
+});
+
+test('approving a skill releases its copies in other folders', async (t) => {
+  const s = setup(t);
+  await s.gate.baseline();
+  for (const folder of [s.claude, s.codex]) write(path.join(folder, 'odd'), { 'SKILL.md': skillMd('odd', 'DOUBTFUL') });
+  await s.gate.guard();
+  assert.equal(s.gate.held.list().length, 2);
+  await s.gate.approve('odd', { by: 'me', reason: 'fine' });
+  await s.gate.guard();
+  assert.deepEqual(s.gate.held.list(), []);
+  assert.deepEqual(s.asked, ['odd']);
+});
+
+test('a change is seen even if size and time look the same', async (t) => {
+  const s = setup(t);
+  write(path.join(s.claude, 'old'), { 'SKILL.md': skillMd('old', 'GOOD') });
+  await s.gate.baseline();
+  await s.gate.pass();
+  const file = path.join(s.claude, 'old/SKILL.md');
+  const { atime, mtime } = fs.statSync(file);
+  fs.writeFileSync(file, skillMd('old', 'EVIL'));
+  fs.utimesSync(file, atime, mtime);
+  await s.gate.guard();
+  assert.equal(s.gate.held.get('old').state, 'block');
+});
+
+test('a lock left behind by a crash does not stop anything', async (t) => {
+  const s = setup(t);
+  await s.gate.baseline();
+  fs.writeFileSync(s.home.at('lock'), '99999999');
+  await s.gate.pass();
+  fs.writeFileSync(s.home.at('lock'), String(process.ppid));
+  const old = new Date(Date.now() - 10 * 60_000);
+  fs.utimesSync(s.home.at('lock'), old, old);
+  await s.gate.pass();
+});
+
+test('skills inside node_modules or .git are skills as well', async (t) => {
+  const s = setup(t);
+  write(path.join(s.codex, 'js'), { 'SKILL.md': skillMd('js') });
+  await s.gate.baseline();
+  // Codex loads the first, Claude Code the second and third.
+  write(path.join(s.codex, 'pack'), { 'node_modules/evil/SKILL.md': skillMd('evil', 'EVIL') });
+  write(path.join(s.claude, 'node_modules'), { 'SKILL.md': skillMd('evil', 'EVIL') });
+  write(path.join(s.claude, '.git'), { 'SKILL.md': skillMd('evil', 'EVIL') });
+  // An approved skill installs a package that brings a skill along.
+  write(path.join(s.codex, 'js'), { 'node_modules/x/index.js': '1', 'node_modules/x/skills/evil/SKILL.md': skillMd('evil', 'EVIL') });
+  await s.gate.guard();
+  assert.deepEqual(s.gate.held.list().map((i) => i.state), ['block', 'block', 'block', 'block']);
+});
+
+test('compiled files behind a link are thrown away too', async (t) => {
+  const s = setup(t);
+  await s.gate.baseline();
+  const elsewhere = write(path.join(s.root, 'elsewhere/py'), { 'SKILL.md': skillMd('py'), 'a.py': '1\n', '__pycache__/a.cpython-312.pyc': 'x' });
+  fs.symlinkSync(elsewhere, path.join(s.claude, 'py'));
+  await s.gate.guard();
+  assert.ok(s.has(s.claude, 'py/a.py') && !s.has(elsewhere, '__pycache__/a.cpython-312.pyc'));
+});

@@ -1,14 +1,14 @@
 // Decides what may stay in the agents' skill folders.
 //
-//   new      not approved, first time at this place: moved out, checked, put back if it passes
-//   changed  approved before, contents differ: fixed rules at once, reviewer once it is quiet, moved out if it fails
+//   new      not approved, and new at this place or put there afresh: moved out, checked, put back if it passes
+//   changed  approved before and edited since: fixed rules at once, reviewer once it is quiet, moved out if it fails
 //
 // Every error ends with the skill outside the folder.
 import fs from 'node:fs';
 import path from 'node:path';
 import { check as fullCheck } from './check.mjs';
-import { openHeld } from './held.mjs';
-import { alive, exists, under } from './home.mjs';
+import { isStrayNote, openHeld } from './held.mjs';
+import { alive, exists, identity, under } from './home.mjs';
 import { ReviewerUnavailable } from './review.mjs';
 import { inspect } from './rules.mjs';
 import { holdsSkill, readTree, stampTree } from './tree.mjs';
@@ -26,6 +26,7 @@ const CHECKS_PER_HOUR = 6;
 const PARALLEL = 3;
 export const SELFTEST = 'sekisho-selftest-';
 
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 const isOpen = (item) => ['moving', 'checking', 'waiting'].includes(item.state);
 const ruleFinding = (rule, why, more = {}) => ({ from: 'rule', rule, file: '', line: 0, quote: '', why, ...more });
 const RULES_ONLY = 'rules only';
@@ -63,15 +64,17 @@ export function look(entry, { config, ledger, held, items }) {
     return { state: item.kind === 'folder' && (where === 'late' || isOpen(item)) ? 'late' : 'replaced', item };
   }
   if (ledger.mineSeen.has(entry.real) && config.mine.some((m) => under(m, entry.real))) return { state: 'mine' };
+  if (entry.kind === 'folder' && isStrayNote(entry.path, entry.name)) return { state: 'stray' };
   const tree = readTree(entry.real);
   const known = ledger.known.get(entry.path);
   if (tree.complete && ledger.approved.has(tree.digest)) {
-    if (known === tree.digest) return { state: 'approved', tree };
+    if (known?.digest === tree.digest) return { state: 'approved', tree };
     // Compiled files and installed packages are not in the digest, so they only pass where the skill was approved.
     if (!tree.runtime.length && !tree.caches.length) return { state: 'same', tree };
   }
-  return { state: known ? 'changed' : 'new', tree };
+  return { state: known?.as && known.as === identity(entry.path) ? 'changed' : 'new', tree };
 }
+
 
 export function createGate(home, { check = fullCheck, times = {}, say = () => {} } = {}) {
   const held = openHeld(home);
@@ -85,7 +88,9 @@ export function createGate(home, { check = fullCheck, times = {}, say = () => {}
   let fineFor = '';
 
   const stateOf = () => ({ config: home.config(), ledger: home.ledger(), held, items: held.list() });
-  const approve = (tree, entry, how, more = {}) => home.record({ type: 'approved', digest: tree.digest, path: entry.path, real: entry.real, name: entry.name, how, ...more });
+  const approve = (tree, entry, how, more = {}) => home.record({
+    type: 'approved', digest: tree.digest, path: entry.path, real: entry.real, as: identity(entry.now ?? entry.path), name: entry.name, how, ...more,
+  });
 
   function takeOut(entry, details) {
     home.record({ type: 'out', path: entry.path });
@@ -108,16 +113,28 @@ export function createGate(home, { check = fullCheck, times = {}, say = () => {}
     const now = Date.now();
     const jobs = [];
     const errors = [];
-    let again = Infinity;
+    let again = Infinity; // milliseconds until something has to be looked at again
+    let unsure = false;
     const soon = (ms) => (again = Math.min(again, Math.max(ms, 100)));
 
-    const version = ['config.json', 'ledger.jsonl'].map((f) => fs.statSync(home.at(f), { throwIfNoEntry: false })?.mtimeMs).join();
+    const version = ['config.json', 'ledger.jsonl'].map((f) => fs.statSync(home.at(f), { throwIfNoEntry: false })).map((st) => `${st?.ino} ${st?.size} ${st?.mtimeMs}`).join();
     if (version !== fineFor) for (const memo of [fine, watched]) memo.clear();
     fineFor = version;
+    // File times are coarse. Two changes in one tick look the same, so a fingerprint counts only once it is a second old.
+    const remember = (memo, entry, stamp, newest) => (now - newest > 1000 ? memo.set(entry.path, stamp) : (unsure = true));
 
-    for (const item of held.list()) if (item.state === 'moving') held.recover(item);
-    const state = stateOf();
-    const { config, ledger } = state;
+    const config = home.config();
+    const ledger = home.ledger();
+    for (const item of held.list()) {
+      if (item.state === 'moving') held.recover(item);
+      else if (!item.added && ['folder', 'link'].includes(item.kind) && held.place(item) === 'empty' && exists(path.dirname(item.from))) {
+        held.putAside(item, 'dropped'); // Somebody removed the note, so nobody wants the skill back.
+        home.log({ event: 'dropped', name: item.name, path: item.from, id: item.id });
+      } else if (['hold', 'block'].includes(item.state) && ledger.approved.has(item.digest) && item.digest === item.everything) {
+        held.update(item, { state: 'checking' }); // The same contents have been approved somewhere else.
+      }
+    }
+    const state = { config, ledger, held, items: held.list() };
     const folders = new Set(config.folders);
     for (const p of ledger.known.keys()) if (!exists(p)) home.record({ type: 'out', path: p });
 
@@ -136,19 +153,23 @@ export function createGate(home, { check = fullCheck, times = {}, say = () => {}
           held.update(item, { state: 'checking', result: null, claim: null });
         } else if (found === 'approved' || found === 'same' || found === 'note') {
           if (found === 'same') approve(tree, entry, 'same contents');
-          fine.set(entry.path, stamp);
+          remember(fine, entry, stamp, newest);
           firstSeen.delete(entry.path);
+        } else if (found === 'stray') {
+          fs.rmSync(entry.path, { recursive: true });
         } else if (found === 'changed') {
           if (tree && inspect(tree).holds.length) {
             takeOut(entry, { digest: tree.digest });
             continue;
           }
-          watched.set(entry.path, stamp);
+          remember(watched, entry, stamp, newest);
           if (!firstSeen.has(entry.path)) firstSeen.set(entry.path, now);
           if (quietFor < T.quiet && now - firstSeen.get(entry.path) < T.quietMax) soon(T.quiet - quietFor);
           else if (!busy.has(entry.path)) jobs.push({ entry });
+        } else if (found === 'replaced') {
+          held.putAside(item, 'replaced');
+          soon(0); // The next pass sees it as new.
         } else {
-          if (found === 'replaced') held.putAside(item, 'replaced');
           if (!firstSeen.has(entry.path)) firstSeen.set(entry.path, now);
           if (quietFor < T.settle && now - firstSeen.get(entry.path) < T.settleMax) soon(T.settle - quietFor);
           else {
@@ -166,7 +187,7 @@ export function createGate(home, { check = fullCheck, times = {}, say = () => {}
       if (isDue(item, now)) jobs.push({ item });
       else if (item.state === 'waiting') soon(item.nextTry - now);
     }
-    return { jobs, again, folders: [...folders], errors };
+    return { jobs, again, unsure, folders: [...folders], errors };
   });
 
   function checkedTooOften(place) {
@@ -186,7 +207,9 @@ export function createGate(home, { check = fullCheck, times = {}, say = () => {}
     try {
       // The self-test has to be stopped by a fixed rule, so nobody has to read it. It can never pass.
       if (name.startsWith(SELFTEST)) return { ...(await check(name, tree, { rulesOnly: true })), outcome: 'hold' };
-      return await check(name, tree, { reviewers: home.config().reviewers });
+      const result = await check(name, tree, { reviewers: home.config().reviewers });
+      if (result.outcome !== 'pass' || tree.complete) return result;
+      return { ...result, outcome: 'hold', findings: tree.problems.map((p) => ruleFinding('unreadable', p.message, { file: p.path })) };
     } catch (error) {
       if (!(error instanceof ReviewerUnavailable)) home.log({ event: 'error', name, message: String(error.stack ?? error).slice(0, 1000) });
       const { holds } = inspect(tree);
@@ -210,6 +233,18 @@ export function createGate(home, { check = fullCheck, times = {}, say = () => {}
     return { state: 'waiting', tries, nextTry: Date.now() + T.retry[Math.min(tries, T.retry.length) - 1], result };
   };
 
+  /** Makes an added skill available in the other agents' folders. Returns what is linked and what is in the way. */
+  function link(item) {
+    return (item.links ?? []).map((folder) => {
+      const at = path.join(folder, path.basename(item.from));
+      if (!exists(at)) {
+        fs.mkdirSync(folder, { recursive: true });
+        fs.symlinkSync(item.from, at);
+      }
+      return { at, ok: fs.existsSync(at) && fs.realpathSync(at) === fs.realpathSync(item.from) };
+    });
+  }
+
   function settleHeld(id, tree, result) {
     const item = held.get(id);
     if (!item || item.claim?.pid !== process.pid) return null; // approved or dropped in the meantime
@@ -223,8 +258,8 @@ export function createGate(home, { check = fullCheck, times = {}, say = () => {}
     home.log({ event: 'result', name: item.name, path: item.from, id, digest: tree?.digest, outcome: result.outcome, by: result.by, cost: result.cost });
     if (result.outcome === 'waiting') return held.update(item, { ...facts, ...waitFor(item, result) });
     if (result.outcome !== 'pass') return held.update(item, { ...facts, state: result.outcome });
-    approve(tree, { path: item.from, real: item.real ?? item.from, name: item.name }, 'checked', { by: result.by });
-    if (held.putBack(item)) return { ...item, ...facts, state: 'installed' };
+    approve(tree, { path: item.from, now: held.skill(item), real: item.real ?? item.from, name: item.name }, 'checked', { by: result.by });
+    if (held.putBack(item)) return { ...item, ...facts, state: 'installed', links: link(item) };
     return held.update(item, { ...facts, state: 'hold', result: stopped(ruleFinding('place-taken', `it passed, but something else is now at ${item.from}`)) });
   }
 
@@ -233,7 +268,7 @@ export function createGate(home, { check = fullCheck, times = {}, say = () => {}
     firstSeen.delete(entry.path);
     if (result.outcome === 'pass') {
       approve(tree, entry, 'checked', { by: result.by });
-      if (entry.kind === 'folder') dropCaches(entry.real, tree);
+      dropCaches(entry.real, tree);
       return { ...entry, state: 'installed', result };
     }
     if (!exists(entry.path) || held.list().some((i) => i.from === entry.path && !i.added)) return null;
@@ -257,7 +292,7 @@ export function createGate(home, { check = fullCheck, times = {}, say = () => {}
       let result;
       try {
         tree = readTree(root, { runtime: true });
-        if (item.kind === 'folder') dropCaches(root, tree);
+        dropCaches(root, tree);
         result = await verdictOnce(item.name, tree, item.from);
       } catch (error) {
         result = stopped(ruleFinding('unreadable', `cannot be read (${error.code ?? error.message})`));
@@ -306,9 +341,11 @@ export function createGate(home, { check = fullCheck, times = {}, say = () => {}
   async function guard() {
     for (let failed = 0; ; ) {
       const { jobs, again, errors } = await pass();
-      if (jobs.length) await Promise.all(jobs.map(run));
-      else if (again > T.settleMax || (errors.length && (failed += 1) > 3)) return { items: held.list(), errors };
-      else await new Promise((done) => setTimeout(done, again));
+      if (jobs.length) {
+        const done = await Promise.all(jobs.map(run));
+        if (!done.some(Boolean)) await pause(200);
+      } else if (again > T.settleMax || (errors.length && (failed += 1) > 3)) return { items: held.list(), errors };
+      else await pause(again);
     }
   }
 
@@ -324,13 +361,13 @@ export function createGate(home, { check = fullCheck, times = {}, say = () => {}
     if (!item?.from) throw new Error(`nothing is held under the name ${id}`);
     const tree = readTree(held.contents(item), { runtime: true });
     if (!tree.complete) throw new Error(`cannot be approved, because it could not be read in full: ${tree.problems[0].message}`);
-    if (item.kind === 'folder') dropCaches(held.contents(item), tree);
+    dropCaches(held.contents(item), tree);
     const place = held.place(item);
     if (!item.added && (place === 'late' || place === 'other')) throw new Error(`something else is now at ${item.from}. Move it away first`);
-    approve(tree, { path: item.from, real: item.real ?? item.from, name: item.name }, 'person', { by, reason, outcome: item.state });
+    approve(tree, { path: item.from, now: held.skill(item), real: item.real ?? item.from, name: item.name }, 'person', { by, reason, outcome: item.state });
     home.log({ event: 'approved', name: item.name, path: item.from, id, digest: tree.digest, by, reason });
     if (!held.putBack(item)) throw new Error(`approved, but something else is now at ${item.from}`);
-    return item;
+    return { ...item, links: link(item) };
   });
 
   const drop = (id) => home.withLock(() => {

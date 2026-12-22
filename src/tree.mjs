@@ -65,6 +65,7 @@ export function classify(name, buf) {
 }
 
 // What git itself keeps in .git. It is not read, so a skill may not point there either (see rules.mjs).
+// The digest only says that there is some, because it grows with every fetch.
 // Anything else in .git, such as settings and hooks, is read like every other file.
 const GIT_HISTORY = /^(?:HEAD|index|packed-refs|shallow|description|gc\.log|[A-Z]+_(?:HEAD|EDITMSG|MSG)|info\/(?:exclude|refs)|objects\/(?:[0-9a-f]{2}\/[0-9a-f]{38,62}|pack\/pack-[0-9a-f]+\.\w+|info\/[\w-]+)|(?:refs|logs|lfs|branches)\/.*|hooks\/[\w-]+\.sample)$/;
 
@@ -126,7 +127,7 @@ function* walk(base, { depth: deepest = LIMITS.depth, runtime = false } = {}) {
         stack.push({ abs: path.join(abs, child.name), rel: to, depth: depth + 1, git: inGit, late: isLate });
       }
     }
-    if (history) yield { ...here, type: 'history' };
+    if (history) yield { ...here, rel: inGit, type: 'history' };
   }
 }
 
@@ -164,8 +165,8 @@ function readLink(base, abs) {
  * must never be approved.
  *
  * Folders that package managers fill are only named in `runtime`. With `runtime: true`
- * their files are read as well. They count in `everything`, not in `digest`. Folders with
- * git history that was not read are named in `history`.
+ * their files are read as well. They count in `everything`, not in `digest`. `history`
+ * names the .git folders with history in them.
  */
 export function readTree(root, { runtime: withRuntime = false, ...limits } = {}) {
   const max = { ...LIMITS, ...limits };
@@ -174,7 +175,7 @@ export function readTree(root, { runtime: withRuntime = false, ...limits } = {})
   const caches = [];
   const runtime = [];
   const problems = [];
-  const history = [];
+  const history = new Set(); // the .git folders that have some
   let newest = 0;
   let total = 0;
   const problem = (where, message) => problems.push({ path: where, message });
@@ -184,7 +185,7 @@ export function readTree(root, { runtime: withRuntime = false, ...limits } = {})
     if (trouble) problem(rel, trouble);
     else if (type === 'cache') caches.push(rel);
     else if (type === 'runtime') runtime.push(rel);
-    else if (type === 'history') history.push(rel);
+    else if (type === 'history') history.add(rel);
     else if (type === 'link') files.push({ path: rel, kind: 'link', late, ...readLink(base, abs) });
     else if (type === 'special') files.push({ path: rel, kind: 'special', late, size: 0, sha256: 'special' });
     else if (type === 'file') {
@@ -214,10 +215,11 @@ export function readTree(root, { runtime: withRuntime = false, ...limits } = {})
       const type = f.kind === 'link' ? 'l' : f.kind === 'special' ? 's' : f.exec ? 'x' : 'f';
       hash.update(`${type}\0${f.path}\0${f.sha256}\n`);
     }
+    for (const h of history) hash.update(`h\0${h}\n`);
     return hash.digest('hex');
   };
   return {
-    root: base, files, caches, runtime, history, problems, newest,
+    root: base, files, caches, runtime, history: [...history], problems, newest,
     complete: problems.length === 0,
     digest: digest(files.filter((f) => !f.late)),
     everything: digest(files),

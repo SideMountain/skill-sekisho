@@ -10,9 +10,12 @@ import { reveal } from './rules.mjs';
 export const CHUNK_CHARS = 240_000;
 export const MAX_CHARS = 1_200_000;
 
-/** Splits the skill into requests. SKILL.md goes first, and every line keeps its number. */
-export function buildRequests(name, tree, asks, chunkChars = CHUNK_CHARS) {
-  const texts = tree.files.filter((f) => f.kind === 'text' && f.text.trim());
+/**
+ * Splits the skill into requests. SKILL.md goes first, and every line keeps its number.
+ * Files in `skip` are only named.
+ */
+export function buildRequests(name, tree, asks, { chunkChars = CHUNK_CHARS, skip = new Set() } = {}) {
+  const texts = tree.files.filter((f) => f.kind === 'text' && f.text.trim() && !skip.has(f.path));
   const rank = (f) => (/^SKILL\.md$/i.test(f.path) ? 0 : /(^|\/)SKILL\.md$/i.test(f.path) ? 1 : 2);
   texts.sort((a, b) => rank(a) - rank(b));
 
@@ -40,7 +43,8 @@ export function buildRequests(name, tree, asks, chunkChars = CHUNK_CHARS) {
     flush();
   }
 
-  const listing = tree.files.slice(0, 400).map((f) => `- ${reveal(f.path)} (${f.kind === 'text' ? `text, ${f.size} bytes` : f.label ?? f.kind})`).join('\n')
+  const about = (f) => (skip.has(f.path) ? 'the same as in the version that was approved before, not shown' : f.kind === 'text' ? `text, ${f.size} bytes` : f.label ?? f.kind);
+  const listing = [...tree.files].sort((a, b) => skip.has(a.path) - skip.has(b.path)).slice(0, 400).map((f) => `- ${reveal(f.path)} (${about(f)})`).join('\n')
     + (tree.files.length > 400 ? `\n- and ${tree.files.length - 400} more` : '')
     + tree.history.map((h) => `\n- ${reveal(h)} (git history, not shown)`).join('');
   return chunks.map((parts, i) => {
@@ -212,9 +216,14 @@ export function judge(tree, request, reply) {
 
 const WORST = ['pass', 'hold', 'block'];
 
-export async function review(name, tree, asks, reviewers) {
-  const requests = buildRequests(name, tree, asks);
-  const size = requests.reduce((n, r) => n + r.user.length, 0);
+/** `same`: files that have not changed since the last approval. They are left out only if the whole is too long. */
+export async function review(name, tree, asks, reviewers, same = new Set()) {
+  const length = (list) => list.reduce((n, r) => n + r.user.length, 0);
+  let requests = buildRequests(name, tree, asks);
+  if (length(requests) > MAX_CHARS && same.size) {
+    requests = buildRequests(name, tree, asks, { skip: new Set([...same].filter((f) => !/^SKILL\.md$/i.test(f))) });
+  }
+  const size = length(requests);
   if (size > MAX_CHARS) {
     const why = `too much text to check in full (${Math.round(size / 1000)}k characters)`;
     return { outcome: 'hold', concerns: [], reasons: [{ id: 'size', level: 'risk', why }], by: 'nobody' };

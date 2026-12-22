@@ -113,8 +113,8 @@ async function init(home, { folder = [], mine = [] }) {
   }
   const found = await createGate(home).baseline();
   const left = found.filter((e) => !e.approved);
-  out(`Watching ${config.folders.length} folders: ${config.folders.map(short).join(', ')}`);
-  out(`Approved as they are: ${found.length - left.length} skills that were already installed. They have not been checked.`);
+  out(`Skill folders: ${config.folders.map(short).join(', ')}`);
+  out(`Already installed, approved without a check: ${found.length - left.length}`);
   for (const e of left) out(`Not approved, because it cannot be read in full (${clean(e.problems[0].message)}): ${short(e.path)}`);
   out(config.reviewers.length
     ? `Reviewers, in this order: ${config.reviewers.map((r) => [r.type, r.model].filter(Boolean).join(' ')).join(', ')}`
@@ -142,6 +142,8 @@ async function checkPaths(home, paths, { 'rules-only': rulesOnly, record, json }
     }
     const name = path.basename(at);
     const tree = readTree(at, { runtime: true });
+    const held = record && createGate(home).held.list().find((i) => i.everything === tree.everything && ['hold', 'block'].includes(i.state));
+    if (held) throw new Error(`this has been stopped before. See: sekisho show ${held.id}`);
     let result;
     try {
       result = await check(name, tree, { reviewers: config.reviewers, rulesOnly });
@@ -155,7 +157,7 @@ async function checkPaths(home, paths, { 'rules-only': rulesOnly, record, json }
     }
     if (json) out(JSON.stringify({ name, path: at, ...result }));
     else {
-      out(headline(result.outcome, name, `${result.files ?? tree.files.length} files`));
+      out(headline(result.outcome, name));
       out(describe(result));
       if (rulesOnly && result.outcome === 'pass') out('  Only the fixed rules were applied. Nobody has read the text, so this does not mean it is safe.');
       out();
@@ -281,8 +283,9 @@ async function approve(home, [name], { reason, 'approved-by': by }) {
     ask.close();
   }
   if (!reason || !by) throw new Error('this is a decision for a person. Outside a terminal it needs --reason TEXT and --approved-by NAME, naming the person who decided');
-  out(`Approved and put back: ${short(item.from)}`);
-  printLinks(await createGate(home).approve(item.id, { by, reason }));
+  const done = await createGate(home).approve(item.id, { by, reason });
+  out(`Approved and put back: ${short(done.from)}`);
+  printLinks(done);
   return 0;
 }
 
@@ -341,10 +344,16 @@ const flag = { type: 'boolean' };
 const many = { type: 'string', multiple: true };
 const COMMANDS = {
   init: [{ folder: many, mine: many }, (home, _, o) => init(home, o)],
-  start: [{}, (home) => {
+  start: [{}, async (home) => {
     home.config();
+    home.ledger();
     if (!service.supported()) throw new Error('this needs Linux with systemd. Elsewhere, keep "sekisho watch" running');
-    out(`Running in the background. Service file: ${short(service.start(SCRIPT))}`);
+    const file = service.start(SCRIPT);
+    for (let n = 0; !watcherState(home); n += 1) {
+      if (n > 100) throw new Error('the service was started but does not look at the folders. See: journalctl --user -u sekisho');
+      await sleep(100);
+    }
+    out(`Running in the background. Service file: ${short(file)}`);
     return 0;
   }],
   stop: [{}, () => {

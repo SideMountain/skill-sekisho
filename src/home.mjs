@@ -7,7 +7,7 @@ export const DEFAULTS = {
   folders: ['~/.claude/skills', '~/.codex/skills', '~/.agents/skills'],
   ignore: ['~/.claude/skills/synced', '~/.codex/skills/.system'],
   mine: [],
-  reviewers: [{ type: 'claude', model: 'claude-sonnet-5-5' }, { type: 'codex' }],
+  reviewers: [{ type: 'claude', model: 'claude-sonnet-5-5' }, { type: 'codex', model: 'gpt-6.2-sol' }],
   install: { to: '~/.agents/skills', links: [] },
 };
 
@@ -64,7 +64,7 @@ export function openHome(dir = process.env.SEKISHO_HOME || '~/.sekisho') {
   const at = (...parts) => path.join(root, ...parts);
 
   const create = () => {
-    for (const part of ['.', 'held', 'replaced', 'dropped', 'fetched']) fs.mkdirSync(at(part), { recursive: true, mode: 0o700 });
+    for (const part of ['.', 'approved', 'held', 'replaced', 'dropped', 'fetched']) fs.mkdirSync(at(part), { recursive: true, mode: 0o700 });
     fs.chmodSync(root, 0o700);
   };
 
@@ -97,7 +97,8 @@ export function openHome(dir = process.env.SEKISHO_HOME || '~/.sekisho') {
 
   /**
    * approved  digests that may be used
-   * known     path in a skill folder -> what was last approved there: { digest, as }
+   * known     path in a skill folder -> what is approved there now: { digest, as }
+   * last      path in a skill folder -> digest last approved there, also if it was moved out since
    * mineSeen  real places of skills that were approved at least once
    */
   const ledger = () => {
@@ -109,6 +110,7 @@ export function openHome(dir = process.env.SEKISHO_HOME || '~/.sekisho') {
     }
     const approved = new Set();
     const known = new Map();
+    const last = new Map();
     const mineSeen = new Set();
     let records = 0;
     for (const line of raw.split('\n')) {
@@ -123,12 +125,26 @@ export function openHome(dir = process.env.SEKISHO_HOME || '~/.sekisho') {
       if (r.type === 'approved' && DIGEST.test(r.digest)) {
         approved.add(r.digest);
         if (r.path) known.set(r.path, { digest: r.digest, as: r.as });
+        if (r.path) last.set(r.path, r.digest);
         if (r.real) mineSeen.add(r.real);
       } else if (r.type === 'out') known.delete(r.path);
     }
     // Without this, losing the file would send every installed skill to the holding area.
     if (!records) throw new SetupProblem(`the list of approved skills (${short(at('ledger.jsonl'))}) is missing or empty. Run: sekisho init`);
-    return { approved, known, mineSeen };
+    return { approved, known, last, mineSeen };
+  };
+
+  /** The files of an approved version, path -> hash, so that an update can be compared with it. */
+  const approvedFiles = (digest) => {
+    try {
+      return new Map(JSON.parse(fs.readFileSync(at('approved', `${digest}.json`), 'utf8')));
+    } catch {
+      return null; // Nothing to compare with, so everything counts as new.
+    }
+  };
+  const keepFiles = (tree) => {
+    const files = [...(approvedFiles(tree.digest) ?? []), ...tree.files.map((f) => [f.path, f.sha256]), ...tree.history.map((h) => [`${h}/`, 'history'])];
+    writeWhole(at('approved', `${tree.digest}.json`), JSON.stringify([...new Map(files)]));
   };
 
   /** Runs fn while no other sekisho process changes anything. fn has to be quick and must not wait for anything. */
@@ -164,6 +180,8 @@ export function openHome(dir = process.env.SEKISHO_HOME || '~/.sekisho') {
     create,
     config,
     ledger,
+    approvedFiles,
+    keepFiles,
     withLock,
     record: (entry) => appendLine(at('ledger.jsonl'), entry),
     log: (entry) => appendLine(at('log.jsonl'), entry),

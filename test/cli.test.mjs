@@ -58,7 +58,7 @@ test('init, add from git, approve, drop', (t) => {
   const c = computer(t);
   assert.match(c.run(['status']).err, /sekisho init/);
   write(c.at('.claude/skills/old'), { 'SKILL.md': skillMd('old') });
-  assert.match(c.run(['init']).out, /Approved as they are: 1 skills/);
+  assert.match(c.run(['init']).out, /approved without a check: 1$/m);
   assert.equal(fs.statSync(c.at('.sekisho')).mode & 0o777, 0o700);
   c.useReviewer();
 
@@ -86,6 +86,7 @@ test('init, add from git, approve, drop', (t) => {
   assert.deepEqual(fs.readdirSync(c.at('.sekisho/fetched')), []);
 
   assert.match(c.run(['show', 'bad']).out, /It does something evil/);
+  assert.match(c.run(['check', '--record', c.at('repo/skills/bad')]).err, /stopped before/);
   assert.equal(c.run(['approve', 'bad', '--reason', 'x']).code, 1, 'outside a terminal it has to name a person');
   assert.equal(c.run(['approve', 'bad', '--reason', 'x', '--approved-by', 'Test']).code, 0);
   assert.ok(c.has('.codex/skills/bad/SKILL.md') && c.has('.claude/skills/bad/SKILL.md'));

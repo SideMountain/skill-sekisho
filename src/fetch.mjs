@@ -31,7 +31,7 @@ const git = (cwd, ...args) => run('git', ['-c', 'core.hooksPath=/dev/null', '-c'
 });
 
 function nameOf(dir, fallback) {
-  const front = /^﻿?---\r?\n([\s\S]*?)\r?\n---/.exec(fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8'))?.[1] ?? '';
+  const front = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8'))?.[1] ?? '';
   const written = /^name:\s*["']?([^"'\n#]+?)["']?\s*$/m.exec(front)?.[1];
   return [written, path.basename(dir), fallback].find((n) => n && NAME.test(n)) ?? 'skill';
 }

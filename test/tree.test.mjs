@@ -25,10 +25,13 @@ test('the digest covers names, contents and whether a file can be run', (t) => {
   assert.notEqual(digest(), second);
 });
 
-test('history in .git does not count, settings and hooks do', (t) => {
+test('git history counts once, when it appears. Settings and hooks always count', (t) => {
   const root = folder(t, { 'SKILL.md': skillMd('x'), '.git/config': '[core]\n' });
+  const without = readTree(root).digest;
+  write(root, { '.git/HEAD': 'ref: refs/heads/main\n' });
   const first = readTree(root).digest;
-  write(root, { [`.git/objects/ab/${'c'.repeat(38)}`]: 'x', '.git/HEAD': 'ref: refs/heads/main\n', '.git/index': '\0', '.git/hooks/pre-push.sample': 'x' });
+  assert.notEqual(first, without);
+  write(root, { [`.git/objects/ab/${'c'.repeat(38)}`]: 'x', '.git/index': '\0', '.git/hooks/pre-push.sample': 'x' });
   assert.equal(readTree(root).digest, first);
   write(root, { '.git/hooks/pre-push': 'x' });
   assert.notEqual(readTree(root).digest, first);

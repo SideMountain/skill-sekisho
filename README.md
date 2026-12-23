@@ -40,7 +40,7 @@ sekisho selftest   # puts a test skill into each folder and sees whether it is r
 
 `sekisho start` needs Linux with systemd. On a Mac, keep `sekisho watch` running instead. Windows is not supported.
 
-To update sekisho, run the same `npm install` and `sekisho start` again.
+To update sekisho, run the same `npm install` and `sekisho start` again. Do that too when you change your Node.js version, because the watcher keeps using the old one.
 
 To check the skills you already have, run `sekisho check ~/.claude/skills/*`.
 
@@ -104,7 +104,9 @@ In `~/.sekisho/config.json`. Changes take effect within a minute.
 
 ## Claude Code: check again at the moment of use
 
-`sekisho hook --settings` prints two hooks to merge into `~/.claude/settings.json`. Claude Code (2.1.295 or later) then refuses every skill that is not approved. That covers the first seconds before a new skill is moved out, the time when the watcher is not running, and the skills and commands that come with a project. If the hook itself fails, the skill is refused as well.
+`sekisho hook --settings` prints two hooks to merge into `~/.claude/settings.json`. Claude Code (2.1.295 or later) then refuses every skill that is not approved. That covers the first seconds before a new skill is moved out, the time when the watcher is not running, and the skills and commands that come with a project.
+
+If the hook itself fails, the skill is refused as well. That is what happens when you remove the Node.js version you installed sekisho with. Install sekisho again then, and replace the two hooks with what `sekisho hook --settings` prints.
 
 What comes with a project stays refused until you have it checked with `sekisho check --record PATH`. Projects under `mine` are exempt.
 

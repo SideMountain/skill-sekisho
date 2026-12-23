@@ -227,6 +227,19 @@ test('a damaged list of approved skills is put aside and started again by init',
   assert.ok(fs.readdirSync(c.at('.sekisho')).some((name) => name.startsWith('approved.damaged-')));
 });
 
+test('guard asks again at once when the reviewer can answer again', (t) => {
+  const c = computer(t);
+  c.run(['init']);
+  c.useReviewer();
+  fs.renameSync(c.at('reviewer.mjs'), c.at('signed-out.mjs'));
+  write(c.at('.claude/skills/later'), { 'SKILL.md': skillMd('later') });
+  assert.match(c.run(['guard']).out, /NOT CHECKED YET {2}later/);
+  assert.match(c.run(['show', 'later']).out, /To try now: sekisho guard/);
+  fs.renameSync(c.at('signed-out.mjs'), c.at('reviewer.mjs'));
+  assert.match(c.run(['guard']).out, /INSTALLED {2}later/);
+  assert.equal(c.read('.claude/skills/later/SKILL.md'), skillMd('later'));
+});
+
 test('a wrong setting is an error, not a way round', (t) => {
   const c = computer(t);
   c.run(['init']);

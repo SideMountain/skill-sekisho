@@ -42,7 +42,7 @@ sekisho selftest   # 各フォルダに試験用のスキルを置き、本当�
 
 `sekisho start` が使えるのは、systemdのあるLinuxだけです。Macでは代わりに `sekisho watch` を動かし続けてください。Windowsには対応していません。
 
-sekishoを更新するときは、同じ `npm install` と `sekisho start` をもう一度実行します。
+sekishoを更新するときは、同じ `npm install` と `sekisho start` をもう一度実行します。Node.jsのバージョンを変えたときも、見張りが前のNode.jsを使い続けるので、同じようにやり直してください。
 
 すでに入っているスキルを調べるには `sekisho check ~/.claude/skills/*` を実行します。
 
@@ -106,7 +106,9 @@ sekisho drop 名前
 
 ## Claude Codeで使う瞬間にも確かめる
 
-`sekisho hook --settings` で表示されるフック2つを `~/.claude/settings.json` に足すと、Claude Code（2.1.295以降）は承認されていないスキルを使えなくなります。新しいスキルが外に出されるまでの数秒間や、見張りが止まっている間も防げます。プロジェクトに付いてくるスキルとコマンドも対象です。フック自体が動かないときも、スキルは使えません。
+`sekisho hook --settings` で表示されるフック2つを `~/.claude/settings.json` に足すと、Claude Code（2.1.295以降）は承認されていないスキルを使えなくなります。新しいスキルが外に出されるまでの数秒間や、見張りが止まっている間も防げます。プロジェクトに付いてくるスキルとコマンドも対象です。
+
+フック自体が動かないときも、スキルは使えません。sekishoを入れたときのNode.jsを消すと、この状態になります。sekishoを入れ直し、フック2つを `sekisho hook --settings` で表示されるものに置き換えてください。
 
 プロジェクトに付いてきたものは、`sekisho check --record パス` で調べて通れば使えるようになります。`mine` に入れた場所のプロジェクトなら、調べなくても使えます。
 

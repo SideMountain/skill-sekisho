@@ -431,6 +431,11 @@ export function createGate(home, { check = fullCheck, times = {}, say = () => {}
     }
   }
 
+  /** A person does not want to wait until the next try of what no reviewer could answer. */
+  const retryNow = () => home.withLock(() => {
+    for (const item of held.list()) if (item.state === 'waiting') held.update(item, { nextTry: 0 });
+  });
+
   /** Looks and checks until nothing is left to do. What another process is checking is left to it. */
   async function guard() {
     for (let failed = 0; ; ) {
@@ -520,5 +525,5 @@ export function createGate(home, { check = fullCheck, times = {}, say = () => {}
     return found;
   });
 
-  return { held, pass, run, guard, survey, approve: approveHeld, add, drop, baseline, record: (tree, entry, how, more) => home.withLock(() => approve(tree, entry, how, more)) };
+  return { held, pass, run, guard, retryNow, survey, approve: approveHeld, add, drop, baseline, record: (tree, entry, how, more) => home.withLock(() => approve(tree, entry, how, more)) };
 }

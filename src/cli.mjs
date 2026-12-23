@@ -234,6 +234,7 @@ async function guard(home, { 'dry-run': dry }) {
     out(`${found.length} skills looked at, ${open.length} not approved. Nothing was changed.`);
     return 0;
   }
+  await gate.retryNow();
   let { items, errors } = await gate.guard();
   const elsewhere = () => items.filter((i) => i.state === 'checking' && i.claim && i.claim.pid !== process.pid && alive(i.claim.pid));
   if (elsewhere().length) out(`Waiting for another sekisho process to finish: ${elsewhere().map((i) => i.id).join(', ')}`);

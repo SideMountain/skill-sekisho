@@ -232,10 +232,24 @@ test('a wrong setting is an error, not a way round', (t) => {
   c.run(['init']);
   const file = c.at('.sekisho/config.json');
   const config = JSON.parse(fs.readFileSync(file, 'utf8'));
-  for (const wrong of ['{', JSON.stringify({ ...config, folders: 'x' }), JSON.stringify({ ...config, mine: ['relative/path'] }), JSON.stringify({ ...config, reviewers: [{ type: 'nobody' }] })]) {
-    fs.writeFileSync(file, wrong);
-    assert.equal(c.run(['guard']).code, 1);
-    assert.equal(c.run(['watch']).code, 1);
+  const { folders, ...others } = config;
+  const wrong = [
+    ['{', /not valid JSON/],
+    ['null', /"folders" is missing/],
+    [others, /"folders" is missing/],
+    [{ ...others, folder: folders }, /"folders" is missing/],
+    [{ ...config, reviewer: [] }, /"reviewer" .* is not a setting/],
+    [{ ...config, folders: 'x' }, /"folders" .* must be a list/],
+    [{ ...config, mine: ['relative/path'] }, /"mine" .* must be a list/],
+    [{ ...config, reviewers: [{ type: 'nobody' }] }, /"reviewers" .* must be a list/],
+  ];
+  for (const [text, message] of wrong) {
+    fs.writeFileSync(file, typeof text === 'string' ? text : JSON.stringify(text));
+    for (const command of ['guard', 'watch']) {
+      const { code, err } = c.run([command]);
+      assert.equal(code, 1);
+      assert.match(err, message);
+    }
   }
 });
 

@@ -105,12 +105,16 @@ export function openHome(dir = process.env.SEKISHO_HOME || '~/.sekisho') {
       if (error.code === 'ENOENT') throw new SetupProblem('sekisho is not set up yet. Run: sekisho init');
       throw error;
     }
-    let c;
+    let given;
     try {
-      c = { ...DEFAULTS, ...JSON.parse(raw) };
+      given = JSON.parse(raw);
     } catch (error) {
       throw new SetupProblem(`${short(at('config.json'))} is not valid JSON (${error.message})`);
     }
+    if (!isRecord(given) || !Object.hasOwn(given, 'folders')) throw new SetupProblem(`"folders" is missing in ${short(at('config.json'))}`);
+    const unknown = Object.keys(given).find((key) => !Object.hasOwn(DEFAULTS, key));
+    if (unknown !== undefined) throw new SetupProblem(`"${unknown}" in ${short(at('config.json'))} is not a setting of sekisho`);
+    const c = { ...DEFAULTS, ...given };
     for (const key of ['folders', 'ignore', 'mine']) {
       if (!Array.isArray(c[key]) || c[key].some((p) => typeof p !== 'string' || !/^[~/]/.test(p))) {
         throw new SetupProblem(`"${key}" in ${short(at('config.json'))} must be a list of absolute paths`);
